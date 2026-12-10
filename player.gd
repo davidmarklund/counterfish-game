@@ -54,6 +54,8 @@ var spawn_pos := SPAWN               # main ändrar den när man byter bana
 var spawn_yaw := -60.0
 var last_damage := 0.0
 
+signal died(attacker: int, head: bool)   # attacker 0 = fallet
+
 # Tillstånd som i pmove
 var on_ground := false
 var on_ladder := false
@@ -72,6 +74,7 @@ var cmd_jump := false
 var cmd_duck := false
 var cmd_walk := false
 var cmd_fire := false
+var bot_fire := false               # testverktyg (--gunner): skjuter utan mus
 var cmd_fire2 := false             # höger musknapp (knivens stick)
 var cmd_slot := 0                  # 1/2/3 = vapen, -1 = förra (Q)
 var cmd_reload := false
@@ -193,7 +196,7 @@ func _read_input() -> void:
 	# I webbläsaren stänger Ctrl+W fliken, så där duckar man med C.
 	cmd_duck = Input.is_physical_key_pressed(KEY_C if _web else KEY_CTRL)
 	cmd_walk = Input.is_physical_key_pressed(KEY_SHIFT)
-	cmd_fire = captured and Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT)
+	cmd_fire = bot_fire or (captured and Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT))
 	cmd_fire2 = captured and Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT)
 	cmd_slot = 0
 	for k: int in [KEY_1, KEY_2, KEY_3]:
@@ -514,10 +517,14 @@ func _check_falling() -> void:
 		fall_velocity = 0.0
 
 
-func take_damage(amount: float) -> void:
+## attacker är spelarens id online (0 för fall), head om det var ett huvudskott.
+func take_damage(amount: float, attacker := 0, head := false) -> void:
 	last_damage = amount
 	health -= int(amount)
+	if attacker != 0:
+		punch.x -= minf(amount * 0.05, 3.0)   # knycken när man blir träffad
 	if health <= 0:
+		died.emit(attacker, head)
 		_respawn()
 
 

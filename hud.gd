@@ -214,40 +214,59 @@ func _sb_text(font: Font, text: String, pos: Vector2, size: float, col: Color, a
 
 func _scoreboard(vs: Vector2, s: float) -> void:
 	# Poängtavlan (håll Tab) i startskärmens stil: mörk panel, lime och
-	# versaler med luft och pill-formade rader. Uppställd som i
-	# 1.6 med lag och kolumner. K = nedskjutna tavlor, D = egna dödsfall.
+	# versaler med luft och pill-formade rader. Uppställd som i 1.6 med lag
+	# och kolumner. Online: alla spelare på servern, K = frags, D = dödsfall.
+	# Utan server (självtestet): bara vi, K = nedskjutna tavlor.
 	if _f_reg == null:
 		_sb_fonts()
-	var T = preload("res://target.gd")
-	var bw := 640.0 * s
-	var bh := 240.0 * s
-	var o := Vector2((vs.x - bw) * 0.5, (vs.y - bh) * 0.45)
+	var teams := {1: [], 2: []}           # lag -> [[namn, K, D, vi själva]]
+	var net = main.net
+	if net.online():
+		var me: int = net.my_id()
+		for id in net.roster:
+			var p: Dictionary = net.roster[id]
+			teams[p.team].append([p.name, p.k, p.d, id == me])
+		for t in teams:
+			teams[t].sort_custom(func(a: Array, b: Array) -> bool: return a[1] > b[1] or (a[1] == b[1] and a[2] < b[2]))
+	else:
+		var T = preload("res://target.gd")
+		teams[1].append([player_name, T.kills, player.deaths, true])
+
+	var row_h := 44.0 * s
+	var row_gap := 8.0 * s
 	var pad := 32.0 * s
+	var bw := 640.0 * s
+	# samma steg som raderna nedan: rubrik, rader, luft mellan lagen
+	var bh := pad + 14.0 * s - 36.0 * s + pad * 0.6
+	for t in [1, 2]:
+		bh += 14.0 * s + maxi(teams[t].size(), 1) * (row_h + row_gap) + 36.0 * s
+	var o := Vector2((vs.x - bw) * 0.5, (vs.y - bh) * 0.45)
 	_sb_box(Rect2(o, Vector2(bw, bh)), Color(SB_BG, 0.96), SB_LINE, 22.0 * s)
 
-	# kolumner
-	var c_score := o.x + bw - pad - 210.0 * s
-	var c_deaths := o.x + bw - pad - 120.0 * s
-	var c_ping := o.x + bw - pad - 30.0 * s
-	var y := o.y + 46.0 * s
+	var c_score := o.x + bw - pad - 150.0 * s
+	var c_deaths := o.x + bw - pad - 50.0 * s
 	var lab := 12.0 * s
-	_sb_text(_f_spaced, "TERRORISTER", Vector2(o.x + pad, y), lab, SB_LIME)
-	_sb_text(_f_spaced, "K", Vector2(c_score, y), lab, SB_DIM, 1)
-	_sb_text(_f_spaced, "D", Vector2(c_deaths, y), lab, SB_DIM, 1)
-	_sb_text(_f_spaced, "PING", Vector2(c_ping, y), lab, SB_DIM, 1)
-	y += 14.0 * s
-	var row := Rect2(o.x + pad - 8.0 * s, y, bw - pad * 2.0 + 16.0 * s, 44.0 * s)
-	_sb_box(row, Color(0, 0, 0, 0), SB_LIME, 22.0 * s, maxi(1, int(2.0 * s)))
-	var ty := y + 29.0 * s
 	var big := 17.0 * s
-	_sb_text(_f_bold, player_name, Vector2(o.x + pad + 12.0 * s, ty), big, SB_TEXT)
-	_sb_text(_f_bold, str(T.kills), Vector2(c_score, ty), big, SB_TEXT, 1)
-	_sb_text(_f_bold, str(player.deaths), Vector2(c_deaths, ty), big, SB_TEXT, 1)
-	_sb_text(_f_bold, "0", Vector2(c_ping, ty), big, SB_DIM, 1)
-
-	y += 88.0 * s
-	_sb_text(_f_spaced, "ANTITERRORISTER", Vector2(o.x + pad, y), lab, SB_DIM)
-	y += 14.0 * s
-	row = Rect2(o.x + pad - 8.0 * s, y, bw - pad * 2.0 + 16.0 * s, 44.0 * s)
-	_sb_box(row, Color(0, 0, 0, 0), SB_LINE, 22.0 * s, maxi(1, int(2.0 * s)))
-	_sb_text(_f_reg, "Inga spelare än", Vector2(o.x + pad + 12.0 * s, y + 29.0 * s), 15.0 * s, SB_DIM)
+	var y := o.y + pad + 14.0 * s
+	for t in [1, 2]:
+		var mine := false
+		for r: Array in teams[t]:
+			mine = mine or r[3]
+		_sb_text(_f_spaced, "TERRORISTER" if t == 1 else "ANTITERRORISTER", Vector2(o.x + pad, y), lab, SB_LIME if mine else SB_DIM)
+		_sb_text(_f_spaced, "K", Vector2(c_score, y), lab, SB_DIM, 1)
+		_sb_text(_f_spaced, "D", Vector2(c_deaths, y), lab, SB_DIM, 1)
+		y += 14.0 * s
+		if teams[t].is_empty():
+			var row := Rect2(o.x + pad - 8.0 * s, y, bw - pad * 2.0 + 16.0 * s, row_h)
+			_sb_box(row, Color(0, 0, 0, 0), SB_LINE, 22.0 * s, maxi(1, int(2.0 * s)))
+			_sb_text(_f_reg, "Inga spelare än", Vector2(o.x + pad + 12.0 * s, y + 29.0 * s), 15.0 * s, SB_DIM)
+			y += row_h + row_gap
+		for r: Array in teams[t]:
+			var row := Rect2(o.x + pad - 8.0 * s, y, bw - pad * 2.0 + 16.0 * s, row_h)
+			_sb_box(row, Color(0, 0, 0, 0), SB_LIME if r[3] else SB_LINE, 22.0 * s, maxi(1, int(2.0 * s)))
+			var ty := y + 29.0 * s
+			_sb_text(_f_bold, str(r[0]), Vector2(o.x + pad + 12.0 * s, ty), big, SB_TEXT)
+			_sb_text(_f_bold, str(r[1]), Vector2(c_score, ty), big, SB_TEXT, 1)
+			_sb_text(_f_bold, str(r[2]), Vector2(c_deaths, ty), big, SB_TEXT, 1)
+			y += row_h + row_gap
+		y += 36.0 * s

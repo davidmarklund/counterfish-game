@@ -4,9 +4,14 @@ extends Node
 ## klienterna, under samma nodsökväg (/root/Main/Net), så att RPC-anropen
 ## hittar rätt.
 ##
-## Steg 1: varje klient skickar sin egen position och blickriktning ungefär
-## 30 gånger i sekunden, servern skickar vidare till de andra, och de andra
-## visar figuren en bit bakåt i tiden så att den glider mjukt.
+## Varje klient skickar sin egen position och blickriktning ungefär 30 gånger
+## i sekunden, servern skickar vidare till de andra, och de andra visar
+## figuren en bit bakåt i tiden så att den glider mjukt.
+##
+## Skott: den som skjuter avgör själv om den träffade någon (så som det såg
+## ut på dess skärm) och skickar skadan via servern till den träffade. Den
+## träffade drar av hälsan och säger till servern om den dog. Servern räknar
+## frags och dödsfall och skickar poängen till alla.
 
 const DEFAULT_PORT := 27015          # samma port som i CS
 const SEND_RATE := 30.0              # uppdateringar per sekund från klienten
@@ -22,11 +27,15 @@ signal player_left(id: int)
 signal player_state(id: int, pos: Vector3, yaw: float, pitch: float, ducked: bool)
 signal server_found(address: String, players: int)
 signal server_missing(reason: String)
+signal hurt(attacker: int, dmg: int, group: String)   # någon träffade oss
+signal score_changed
+signal remote_shot(id: int, kind: int)
 
 var is_server := false
 var my_team := 1
 var my_slot := 0
-var players := {}                    # server: id -> {name, team, slot}
+var players := {}                    # server: id -> {name, team, slot, k, d}
+var roster := {}                     # klient: id -> {name, team, k, d}, vi själva också
 var _send_acc := 0.0
 var _joining := false
 
@@ -151,6 +160,7 @@ func leave() -> void:
 		multiplayer.multiplayer_peer.close()
 		multiplayer.multiplayer_peer = OfflineMultiplayerPeer.new()
 	_joining = false
+	roster.clear()
 
 
 func online() -> bool:
@@ -168,6 +178,27 @@ func send_state(dt: float, pos: Vector3, yaw: float, pitch: float, ducked: bool)
 		return
 	_send_acc = 0.0
 	_state.rpc_id(1, pos, yaw, pitch, ducked)
+
+
+## Vi träffade en annan spelare (dmg är redan räknad med träffzonen).
+func send_hit(victim: int, dmg: int, group: String) -> void:
+	if online():
+		_hit.rpc_id(1, victim, dmg, group)
+
+
+## Vi dog. attacker är 0 om vi dog av fallet.
+func send_death(attacker: int, head: bool) -> void:
+	if online():
+		_died.rpc_id(1, attacker, head)
+
+
+func send_shot(kind: int) -> void:
+	if online():
+		_shot.rpc_id(1, kind)
+
+
+func my_id() -> int:
+	return multiplayer.get_unique_id()
 
 
 # --- klient ---
@@ -200,19 +231,48 @@ func _welcome(team: int, slot: int, others: Array) -> void:
 	my_team = team
 	my_slot = slot
 	print("NÄT: med på servern, lag %d, %d andra spelare" % [team, others.size()])
+	roster.clear()
+	roster[my_id()] = {"name": _my_name, "team": team, "k": 0, "d": 0}
+	for p: Array in others:
+		roster[p[0]] = {"name": p[1], "team": p[2], "k": p[3], "d": p[4]}
 	connected.emit()
 	for p: Array in others:
 		player_joined.emit(p[0], p[1], p[2])
+	score_changed.emit()
 
 
 @rpc("authority", "call_remote", "reliable")
 func _joined(id: int, pname: String, team: int) -> void:
+	roster[id] = {"name": pname, "team": team, "k": 0, "d": 0}
 	player_joined.emit(id, pname, team)
+	score_changed.emit()
 
 
 @rpc("authority", "call_remote", "reliable")
 func _left(id: int) -> void:
+	roster.erase(id)
 	player_left.emit(id)
+	score_changed.emit()
+
+
+@rpc("authority", "call_remote", "reliable")
+func _hurt(attacker: int, dmg: int, group: String) -> void:
+	print("NÄT: träffad av %d, %d skada (%s)" % [attacker, dmg, group])
+	hurt.emit(attacker, dmg, group)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _score(id: int, k: int, d: int) -> void:
+	print("NÄT: poäng %d: %d/%d" % [id, k, d])
+	if roster.has(id):
+		roster[id].k = k
+		roster[id].d = d
+		score_changed.emit()
+
+
+@rpc("authority", "call_remote", "unreliable_ordered")
+func _remote_shot(id: int, kind: int) -> void:
+	remote_shot.emit(id, kind)
 
 
 @rpc("authority", "call_remote", "unreliable_ordered")
@@ -255,8 +315,8 @@ func _hello(pname: String) -> void:
 		slot += 1
 	var others := []
 	for oid in players:
-		others.append([oid, players[oid].name, players[oid].team])
-	players[id] = {"name": pname, "team": team, "slot": slot}
+		others.append([oid, players[oid].name, players[oid].team, players[oid].k, players[oid].d])
+	players[id] = {"name": pname, "team": team, "slot": slot, "k": 0, "d": 0}
 	print("SERVER: %s gick med i lag %d (id %d)" % [pname, team, id])
 	_welcome.rpc_id(id, team, slot, others)
 	for oid in players:
@@ -274,3 +334,42 @@ func _state(pos: Vector3, yaw: float, pitch: float, ducked: bool) -> void:
 	for oid in players:
 		if oid != id:
 			_remote_state.rpc_id(oid, id, pos, yaw, pitch, ducked)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _hit(victim: int, dmg: int, group: String) -> void:
+	if not is_server:
+		return
+	var id := multiplayer.get_remote_sender_id()
+	if id == victim or not players.has(id) or not players.has(victim):
+		return
+	if players[id].team == players[victim].team:
+		return                       # ingen lagskada
+	_hurt.rpc_id(victim, id, clampi(dmg, 0, 500), group)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _died(attacker: int, head: bool) -> void:
+	if not is_server:
+		return
+	var id := multiplayer.get_remote_sender_id()
+	if not players.has(id):
+		return
+	players[id].d += 1
+	_score.rpc(id, players[id].k, players[id].d)
+	if attacker != id and players.has(attacker) and players[attacker].team != players[id].team:
+		players[attacker].k += 1
+		_score.rpc(attacker, players[attacker].k, players[attacker].d)
+		print("SERVER: %s sköt %s%s" % [players[attacker].name, players[id].name, " (huvudskott)" if head else ""])
+
+
+@rpc("any_peer", "call_remote", "unreliable_ordered")
+func _shot(kind: int) -> void:
+	if not is_server:
+		return
+	var id := multiplayer.get_remote_sender_id()
+	if not players.has(id):
+		return
+	for oid in players:
+		if oid != id:
+			_remote_shot.rpc_id(oid, id, kind)

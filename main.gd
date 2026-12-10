@@ -35,6 +35,8 @@ var remotes := {}                  # andra spelare: id -> remote_player.gd
 var _server := false
 var _want_join := false          # SPELA ONLINE väntar på svar från workern
 var _bot := false                  # testverktyg: --bot springer i cirkel
+var _gunner := false               # testverktyg: --gunner ställer sig nära en annan spelare och skjuter
+var _gun_t := 0.0
 
 
 func _ready() -> void:
@@ -97,6 +99,15 @@ func _ready() -> void:
 	net.player_joined.connect(_on_remote_joined)
 	net.player_left.connect(_on_remote_left)
 	net.player_state.connect(_on_remote_state)
+	net.hurt.connect(func(attacker: int, dmg: int, group: String) -> void:
+		player.take_damage(dmg, attacker, group == "head"))
+	net.remote_shot.connect(func(id: int, kind: int) -> void:
+		if remotes.has(id):
+			remotes[id].shoot(kind))
+	player.died.connect(func(attacker: int, head: bool) -> void:
+		net.send_death(attacker, head))
+	player.weapon.fired.connect(func(kind: int) -> void:
+		net.send_shot(kind))
 	_load_settings()
 
 	var args := OS.get_cmdline_user_args()
@@ -118,6 +129,15 @@ func _ready() -> void:
 			if a.begins_with("--join="):
 				auto_join = a.substr(7)
 		_bot = "--bot" in args
+		_gunner = "--gunner" in args
+		if "--tab" in args:          # testverktyg: bild av poängtavlan efter 12 s
+			hud.force_scoreboard = true
+			get_tree().create_timer(12.0).timeout.connect(func() -> void:
+				var out := OS.get_user_data_dir()
+				for a in args:
+					if a.begins_with("--out="):
+						out = a.substr(6)
+				get_viewport().get_texture().get_image().save_png(out + "/tab.png"))
 		if OS.has_feature("web"):
 			var q := str(JavaScriptBridge.eval("new URLSearchParams(location.search).get('join') || ''", true))
 			if q != "" and q != "null":
@@ -273,6 +293,17 @@ func _physics_process(dt: float) -> void:
 	if _bot:
 		player.cmd_forward = 1.0
 		player.yaw += 1.2
+	if _gunner and net.online() and not remotes.is_empty():
+		var r: Node3D = remotes.values()[0]
+		if r.visible:
+			if _gun_t == 0.0:
+				player.global_position = r.global_position + Vector3(0, 0.05, 4.0)
+				player.velocity = Vector3.ZERO
+			_gun_t += dt
+			var d: Vector3 = r.global_position + Vector3(0, 1.3, 0) - player.eye_position()
+			player.yaw = rad_to_deg(atan2(-d.x, -d.z))
+			player.pitch = rad_to_deg(atan2(d.y, Vector2(d.x, d.z).length()))
+			player.bot_fire = fmod(_gun_t, 0.6) < 0.05 and _gun_t > 1.0
 	# Gå över ett vapen som ligger still för att plocka upp det. Som i CS går
 	# det bara när man inte redan har ett sådant (AK eller pistol), och ett
 	# kastat vapen måste ha landat.
@@ -1003,6 +1034,10 @@ func _on_remote_joined(id: int, pname: String, team: int) -> void:
 	var r = preload("res://remote_player.gd").new()
 	r.pname = pname
 	r.team = team
+	r.peer_id = id
+	r.net = net
+	r.my_team = net.my_team
+	r.shot_streams = [player.weapon._shot_player.stream, player.weapon._pistol_player.stream]
 	add_child(r)
 	remotes[id] = r
 

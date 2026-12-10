@@ -79,6 +79,7 @@ var _knife_stab := false
 
 # Släng (G) och plocka upp. Kastas en kort bit framåt.
 signal dropped(xform: Transform3D, vel: Vector3, clip: int, reserve: int, kind: int)
+signal fired(kind: int)              # online: de andra ska höra skottet (0 = AK, 1 = Glock)
 const DEPLOY_TIME := 0.75       # DefaultDeploy: nästa skott tidigast efter 0,75 s
 const DROP_TIME := 0.42
 const DROP_RELEASE := 0.6       # andel av DROP_TIME då vapnet lämnar handen
@@ -472,6 +473,7 @@ func _fire() -> void:
 	var snd := _pistol_player if slot == GLOCK else _shot_player
 	snd.pitch_scale = float(94 + _rng.randi_range(0, 15)) / 100.0   # som PLAY_EVENT_SOUND
 	snd.play()
+	fired.emit(1 if slot == GLOCK else 0)
 
 
 func _fire_bullet(src: Vector3, dir: Vector3) -> void:
