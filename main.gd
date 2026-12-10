@@ -46,20 +46,25 @@ func _ready() -> void:
 		_start_server(uargs)
 		return
 	_build_environment()
-	_build_level()
+	# Spelarna har bara Aim. Testrummet och testhallen byggs bara för
+	# självtestet (--selftest, --shot), som mäter rörelse och skott där.
+	var dev := "--selftest" in uargs or "--shot" in uargs
+	if dev:
+		_build_level()
 
 	player = preload("res://player.gd").new()
 	player.name = "Player"
 	add_child(player)
 
-	_spawn_target(Vector3(8, 0, 6.5), 200.0)
-	_spawn_target(Vector3(3.5, 0, 3.5), 120.0, Vector3(0, 0, 3))
-	_spawn_target(Vector3(9, 0, -6.5), 180.0)
-	_spawn_target(Vector3(8.5, 2.7, -7), 180.0)
-	_spawn_target(Vector3(-9.5, 0, -3), 90.0)
-	# testhallen: tavlor bakom träskivan och betongväggen
-	wood_target = _spawn_target(Vector3(-21, 0, 0), 90.0)
-	wall_target = _spawn_target(Vector3(-21, 0, 4), 90.0)
+	if dev:
+		_spawn_target(Vector3(8, 0, 6.5), 200.0)
+		_spawn_target(Vector3(3.5, 0, 3.5), 120.0, Vector3(0, 0, 3))
+		_spawn_target(Vector3(9, 0, -6.5), 180.0)
+		_spawn_target(Vector3(8.5, 2.7, -7), 180.0)
+		_spawn_target(Vector3(-9.5, 0, -3), 90.0)
+		# testhallen: tavlor bakom träskivan och betongväggen
+		wood_target = _spawn_target(Vector3(-21, 0, 0), 90.0)
+		wall_target = _spawn_target(Vector3(-21, 0, 4), 90.0)
 	_build_aim_map()
 	_bake_static()
 	player.weapon.dropped.connect(_on_gun_dropped)
@@ -73,7 +78,6 @@ func _ready() -> void:
 
 	menu = preload("res://menu.gd").new()
 	add_child(menu)
-	menu.start_pressed.connect(_on_start)
 	pause = preload("res://pause.gd").new()
 	add_child(pause)
 	pause.resume_pressed.connect(_resume)
@@ -218,7 +222,7 @@ func _open_menu(lookup := true) -> void:
 		net.leave()
 		_clear_remotes()
 		menu.set_status("")
-	menu.open(0 if on_aim else 1)
+	menu.open()
 	if lookup:
 		_want_join = false
 		net.find_server()             # visa om servern är igång
@@ -226,15 +230,6 @@ func _open_menu(lookup := true) -> void:
 	get_viewport().disable_3d = true
 	player.input_enabled = false
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
-
-
-func _on_start(map_index: int) -> void:
-	menu.hide()
-	get_viewport().disable_3d = false
-	_go_to_map(map_index == 0)
-	player.weapon.prewarm()
-	player.input_enabled = true
-	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 
 
 func _menu_shot() -> void:
@@ -346,9 +341,6 @@ func _unhandled_input(event: InputEvent) -> void:
 			KEY_T:
 				if not menu.visible and player.input_enabled:
 					spray()
-			KEY_F4:
-				if not net.online():
-					_go_to_map(not on_aim)
 			KEY_F3:
 				quality = (quality + 1) % 3
 				_quality_manual = true

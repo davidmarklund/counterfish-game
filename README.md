@@ -22,7 +22,6 @@ Spelet finns som exe för Windows och som webbversion. Båda laddas upp till Clo
 | Tab | poängtavla |
 | Esc | meny |
 | F3 | grafiknivå |
-| F4 | byt bana (inte online) |
 | F11 | helskärm |
 
 Självtest: `godot --path . -- --selftest`, som ska sluta med `KLART, fel: 0`.

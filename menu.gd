@@ -1,8 +1,8 @@
 extends CanvasLayer
 ## Startskärmen i samma stil som podfish.app: mörk bakgrund, limegrön
-## fiskkontur, val av bana och en START-knapp som en pill.
+## fiskkontur och en SPELA ONLINE-knapp som en pill. Spelet finns bara online,
+## på banan Aim, och det finns en server som alla hamnar på.
 
-signal start_pressed(map_index: int)
 signal profile_pressed
 signal join_pressed
 
@@ -11,14 +11,10 @@ const LIME := Color("#D2E36E")
 const TEXT := Color("#EFEEEA")
 const DIM := Color("#A7A7A4")
 const LINE := Color("#3C3C3A")
-const MAPS := ["Aim", "Testbana"]
 
-var selected := 0
-var _map_buttons: Array[Button] = []
 var _start: Button
 var _name_label: Label
 var blocked := false            # profilen är öppen: tangenterna går till den
-var _join_btn: Button
 var _status: Label
 
 
@@ -49,34 +45,8 @@ func _ready() -> void:
 
 	box.add_child(FishLogo.new(LIME))
 
-	# val av bana: två pills, den valda har limegrön kant och text
-	var pick := VBoxContainer.new()
-	pick.add_theme_constant_override("separation", 10)
-	var label := Label.new()
-	label.text = "BANA"
-	label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	label.add_theme_font_override("font", spaced)
-	label.add_theme_font_size_override("font_size", 13)
-	label.add_theme_color_override("font_color", DIM)
-	pick.add_child(label)
-	var row := HBoxContainer.new()
-	row.alignment = BoxContainer.ALIGNMENT_CENTER
-	row.add_theme_constant_override("separation", 12)
-	for i in MAPS.size():
-		var b := Button.new()
-		b.text = MAPS[i]
-		b.custom_minimum_size = Vector2(112, 36)
-		b.focus_mode = Control.FOCUS_NONE
-		b.add_theme_font_override("font", bold)
-		b.add_theme_font_size_override("font_size", 14)
-		b.pressed.connect(_select.bind(i))
-		row.add_child(b)
-		_map_buttons.append(b)
-	pick.add_child(row)
-	box.add_child(pick)
-
 	_start = Button.new()
-	_start.text = "START"
+	_start.text = "SPELA"
 	_start.custom_minimum_size = Vector2(236, 44)
 	_start.add_theme_font_override("font", spaced)
 	_start.add_theme_font_size_override("font_size", 15)
@@ -86,32 +56,15 @@ func _ready() -> void:
 	_start.add_theme_stylebox_override("hover", _pill(LIME.lightened(0.12), LIME, 0))
 	_start.add_theme_stylebox_override("pressed", _pill(LIME.darkened(0.1), LIME, 0))
 	_start.add_theme_stylebox_override("focus", StyleBoxEmpty.new())   # Enter fungerar ändå
-	_start.pressed.connect(func() -> void: start_pressed.emit(selected))
+	_start.add_theme_stylebox_override("disabled", _pill(LINE, LINE, 0))
+	_start.add_theme_color_override("font_disabled_color", TEXT)
+	_start.pressed.connect(_join)
+	# under knappen: om servern är igång, eller vad som gick fel
+	var online := VBoxContainer.new()
+	online.add_theme_constant_override("separation", 14)
 	var start_row := CenterContainer.new()
 	start_row.add_child(_start)
-	box.add_child(start_row)
-
-	# spela mot andra: det finns en server som alla hamnar på
-	var online := VBoxContainer.new()
-	online.add_theme_constant_override("separation", 10)
-	var orow := CenterContainer.new()
-	_join_btn = Button.new()
-	_join_btn.text = "SPELA ONLINE"
-	_join_btn.custom_minimum_size = Vector2(236, 40)
-	_join_btn.focus_mode = Control.FOCUS_NONE
-	_join_btn.add_theme_font_override("font", spaced)
-	_join_btn.add_theme_font_size_override("font_size", 14)
-	for state in ["font_color", "font_pressed_color"]:
-		_join_btn.add_theme_color_override(state, LIME)
-	_join_btn.add_theme_color_override("font_hover_color", TEXT)
-	_join_btn.add_theme_color_override("font_disabled_color", DIM)
-	_join_btn.add_theme_stylebox_override("normal", _pill(Color(0, 0, 0, 0), LIME, 2))
-	_join_btn.add_theme_stylebox_override("hover", _pill(Color(0, 0, 0, 0), LIME, 2))
-	_join_btn.add_theme_stylebox_override("pressed", _pill(Color(0, 0, 0, 0), LIME, 2))
-	_join_btn.add_theme_stylebox_override("disabled", _pill(Color(0, 0, 0, 0), LINE, 2))
-	_join_btn.pressed.connect(_join)
-	orow.add_child(_join_btn)
-	online.add_child(orow)
+	online.add_child(start_row)
 	_status = Label.new()
 	_status.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_status.add_theme_font_override("font", regular)
@@ -120,7 +73,6 @@ func _ready() -> void:
 	_status.custom_minimum_size = Vector2(0, 18)
 	online.add_child(_status)
 	box.add_child(online)
-
 
 	# profil uppe till höger: namnet och en rund ikon man klickar på
 	var corner := HBoxContainer.new()
@@ -142,11 +94,9 @@ func _ready() -> void:
 	corner.add_child(icon)
 	add_child(corner)
 
-	_select(0)
-
 
 func _join() -> void:
-	if _start.disabled or _join_btn.disabled:
+	if _start.disabled:
 		return
 	join_pressed.emit()
 
@@ -158,36 +108,19 @@ func set_status(text: String, error := false) -> void:
 
 
 func set_joining(on: bool) -> void:
-	_join_btn.disabled = on
 	_start.disabled = on
+	_start.text = "ANSLUTER …" if on else "SPELA"
 
 
-## Medan webbläsaren förbereder grafiken går det inte att starta.
+## Medan webbläsaren förbereder grafiken går det inte att ansluta.
 func set_loading(on: bool) -> void:
 	_start.disabled = on
-	_join_btn.disabled = on
-	_start.text = "LADDAR …" if on else "START"
-	_start.add_theme_stylebox_override("disabled", _pill(LINE, LINE, 0))
-	_start.add_theme_color_override("font_disabled_color", TEXT)
+	_start.text = "LADDAR …" if on else "SPELA"
 
 
-func open(map_index: int) -> void:
-	_select(map_index)
+func open() -> void:
 	show()
 	_start.grab_focus()
-
-
-func _select(i: int) -> void:
-	selected = clampi(i, 0, MAPS.size() - 1)
-	for k in _map_buttons.size():
-		var b := _map_buttons[k]
-		var on := k == selected
-		var col := LIME if on else DIM
-		for state in ["font_color", "font_hover_color", "font_pressed_color"]:
-			b.add_theme_color_override(state, col if state != "font_hover_color" or on else TEXT)
-		b.add_theme_stylebox_override("normal", _pill(Color(0, 0, 0, 0), LIME if on else LINE, 2))
-		b.add_theme_stylebox_override("hover", _pill(Color(0, 0, 0, 0), LIME, 2))
-		b.add_theme_stylebox_override("pressed", _pill(Color(0, 0, 0, 0), LIME, 2))
 
 
 func _pill(fill: Color, border: Color, width: int) -> StyleBoxFlat:
@@ -207,16 +140,8 @@ func _input(event: InputEvent) -> void:
 		return
 	if event is InputEventKey and event.pressed and not event.echo:
 		match event.physical_keycode:
-			KEY_LEFT, KEY_A:
-				_select(selected - 1)
-				get_viewport().set_input_as_handled()
-			KEY_RIGHT, KEY_D:
-				_select(selected + 1)
-				get_viewport().set_input_as_handled()
 			KEY_ENTER, KEY_KP_ENTER, KEY_SPACE:
-				if _start.disabled:
-					return
-				start_pressed.emit(selected)
+				_join()
 				get_viewport().set_input_as_handled()
 
 
