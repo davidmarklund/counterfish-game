@@ -37,8 +37,9 @@ services:
     restart: unless-stopped
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-      - ./docker-compose.yml:/compose/docker-compose.yml:ro
-      - ./server.env:/compose/server.env:ro
+      # hela mappen, inte enskilda filer: en fil som skrivs om (sed -i, editorer)
+      # blir annars kvar i sin gamla version här inne
+      - .:/compose:ro
     working_dir: /compose
     entrypoint: ["sh", "-c"]
     command:
