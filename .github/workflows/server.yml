@@ -1,0 +1,37 @@
+# Bygger spelservern som en Docker-avbildning vid varje push till main och
+# lägger den på ghcr.io/davidmarklund/counterfish-server:latest. Servrar som
+# kör docker-compose.yml hämtar den nya versionen inom fem minuter.
+
+name: Server
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  bygg:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/davidmarklund/counterfish-server:latest
+            ghcr.io/davidmarklund/counterfish-server:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

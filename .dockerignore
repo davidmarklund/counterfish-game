@@ -1,0 +1,8 @@
+.git
+.github
+.godot
+release
+*_preview.png
+*_preview.png.import
+Dockerfile
+docker-compose.yml

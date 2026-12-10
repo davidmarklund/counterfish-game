@@ -1,0 +1,209 @@
+extends Node
+## Nätverket: en server som alla ansluter till över WebSocket, så att både
+## exe- och webbversionen kan vara med. Samma skript körs på servern och hos
+## klienterna, under samma nodsökväg (/root/Main/Net), så att RPC-anropen
+## hittar rätt.
+##
+## Steg 1: varje klient skickar sin egen position och blickriktning ungefär
+## 30 gånger i sekunden, servern skickar vidare till de andra, och de andra
+## visar figuren en bit bakåt i tiden så att den glider mjukt.
+
+const DEFAULT_PORT := 27015          # samma port som i CS
+const SEND_RATE := 30.0              # uppdateringar per sekund från klienten
+
+signal connected                     # klient: vi är med på servern
+signal connect_failed(reason: String)
+signal disconnected(reason: String)
+signal player_joined(id: int, pname: String, team: int)
+signal player_left(id: int)
+signal player_state(id: int, pos: Vector3, yaw: float, pitch: float, ducked: bool)
+
+var is_server := false
+var my_team := 1
+var my_slot := 0
+var players := {}                    # server: id -> {name, team, slot}
+var _send_acc := 0.0
+var _joining := false
+
+
+func host(port: int) -> Error:
+	var peer := WebSocketMultiplayerPeer.new()
+	var err := peer.create_server(port)
+	if err != OK:
+		return err
+	multiplayer.multiplayer_peer = peer
+	is_server = true
+	multiplayer.peer_connected.connect(_on_peer_connected)
+	multiplayer.peer_disconnected.connect(_on_peer_disconnected)
+	print("SERVER: lyssnar på port %d" % port)
+	return OK
+
+
+## Gör en adress av det man skrivit: "1.2.3.4", "dator:27015",
+## "https://xyz.trycloudflare.com" eller en hel ws://-adress.
+static func normalize(addr: String) -> String:
+	var a := addr.strip_edges()
+	if a.begins_with("https://"):
+		a = "wss://" + a.substr(8)
+	elif a.begins_with("http://"):
+		a = "ws://" + a.substr(7)
+	if not (a.begins_with("ws://") or a.begins_with("wss://")):
+		a = "ws://" + a
+	var rest := a.substr(a.find("//") + 2)
+	var host_part := rest.split("/")[0]
+	# ingen port angiven och vanlig ws: använd spelets port
+	if a.begins_with("ws://") and not ":" in host_part:
+		a = a.replace(host_part, host_part + ":%d" % DEFAULT_PORT)
+	return a
+
+
+func join(addr: String) -> Error:
+	leave()
+	var url := normalize(addr)
+	if OS.has_feature("web") and url.begins_with("ws://") \
+			and str(JavaScriptBridge.eval("location.protocol", true)) == "https:" \
+			and not ("localhost" in url or "127.0.0.1" in url):
+		connect_failed.emit("Webbversionen kräver en säker adress (wss:// eller https://)")
+		return ERR_UNAVAILABLE
+	var peer := WebSocketMultiplayerPeer.new()
+	var err := peer.create_client(url)
+	if err != OK:
+		connect_failed.emit("Ogiltig adress: " + url)
+		return err
+	multiplayer.multiplayer_peer = peer
+	_joining = true
+	if not multiplayer.connected_to_server.is_connected(_on_connected):
+		multiplayer.connected_to_server.connect(_on_connected)
+		multiplayer.connection_failed.connect(_on_failed)
+		multiplayer.server_disconnected.connect(_on_server_gone)
+	print("NÄT: ansluter till ", url)
+	return OK
+
+
+func leave() -> void:
+	if multiplayer.multiplayer_peer and not is_server:
+		multiplayer.multiplayer_peer.close()
+		multiplayer.multiplayer_peer = OfflineMultiplayerPeer.new()
+	_joining = false
+
+
+func online() -> bool:
+	return not is_server and multiplayer.multiplayer_peer != null \
+		and not (multiplayer.multiplayer_peer is OfflineMultiplayerPeer) \
+		and multiplayer.multiplayer_peer.get_connection_status() == MultiplayerPeer.CONNECTION_CONNECTED
+
+
+## Klienten anropar detta varje fysiksteg med sitt eget läge.
+func send_state(dt: float, pos: Vector3, yaw: float, pitch: float, ducked: bool) -> void:
+	if not online():
+		return
+	_send_acc += dt
+	if _send_acc < 1.0 / SEND_RATE:
+		return
+	_send_acc = 0.0
+	_state.rpc_id(1, pos, yaw, pitch, ducked)
+
+
+# --- klient ---
+
+var _my_name := "Spelare"
+
+
+func set_my_name(n: String) -> void:
+	_my_name = n
+
+
+func _on_connected() -> void:
+	_joining = false
+	_hello.rpc_id(1, _my_name)
+
+
+func _on_failed() -> void:
+	_joining = false
+	multiplayer.multiplayer_peer = OfflineMultiplayerPeer.new()
+	connect_failed.emit("Kunde inte ansluta")
+
+
+func _on_server_gone() -> void:
+	multiplayer.multiplayer_peer = OfflineMultiplayerPeer.new()
+	disconnected.emit("Servern stängde anslutningen")
+
+
+@rpc("authority", "call_remote", "reliable")
+func _welcome(team: int, slot: int, others: Array) -> void:
+	my_team = team
+	my_slot = slot
+	connected.emit()
+	for p: Array in others:
+		player_joined.emit(p[0], p[1], p[2])
+
+
+@rpc("authority", "call_remote", "reliable")
+func _joined(id: int, pname: String, team: int) -> void:
+	player_joined.emit(id, pname, team)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _left(id: int) -> void:
+	player_left.emit(id)
+
+
+@rpc("authority", "call_remote", "unreliable_ordered")
+func _remote_state(id: int, pos: Vector3, yaw: float, pitch: float, ducked: bool) -> void:
+	player_state.emit(id, pos, yaw, pitch, ducked)
+
+
+# --- server ---
+
+func _on_peer_connected(id: int) -> void:
+	print("SERVER: ansluten ", id)
+
+
+func _on_peer_disconnected(id: int) -> void:
+	if players.has(id):
+		print("SERVER: %s lämnade" % players[id].name)
+		players.erase(id)
+		_left.rpc(id)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _hello(pname: String) -> void:
+	if not is_server:
+		return
+	var id := multiplayer.get_remote_sender_id()
+	pname = pname.strip_edges().left(20)
+	if pname == "":
+		pname = "Spelare"
+	# varannan till varje lag, och en egen startplats i laget
+	var counts := [0, 0, 0]
+	for p in players.values():
+		counts[p.team] += 1
+	var team := 1 if counts[1] <= counts[2] else 2
+	var used := {}
+	for p in players.values():
+		if p.team == team:
+			used[p.slot] = true
+	var slot := 0
+	while used.has(slot):
+		slot += 1
+	var others := []
+	for oid in players:
+		others.append([oid, players[oid].name, players[oid].team])
+	players[id] = {"name": pname, "team": team, "slot": slot}
+	print("SERVER: %s gick med i lag %d (id %d)" % [pname, team, id])
+	_welcome.rpc_id(id, team, slot, others)
+	for oid in players:
+		if oid != id:
+			_joined.rpc_id(oid, id, pname, team)
+
+
+@rpc("any_peer", "call_remote", "unreliable_ordered")
+func _state(pos: Vector3, yaw: float, pitch: float, ducked: bool) -> void:
+	if not is_server:
+		return
+	var id := multiplayer.get_remote_sender_id()
+	if not players.has(id):
+		return
+	for oid in players:
+		if oid != id:
+			_remote_state.rpc_id(oid, id, pos, yaw, pitch, ducked)

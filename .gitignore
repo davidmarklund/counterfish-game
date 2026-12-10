@@ -1,0 +1,9 @@
+# Godots egna filer, skapas på nytt när projektet öppnas
+.godot/
+
+# färdiga byggen (exe, zip och webbversionen) laddas upp till R2, inte hit
+release/
+
+# skärmbilder som togs under utvecklingen
+*_preview.png
+*_preview.png.import

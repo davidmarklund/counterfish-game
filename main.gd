@@ -1,0 +1,1059 @@
+extends Node3D
+## Bygger banan, ljuset, spelaren och måltavlorna i kod.
+## Mått: 1 enhet (u) i 1.6 = 0,0254 m. Lådorna är märkta med sin höjd i u.
+
+const U := 0.0254
+const QUALITY_NAMES := ["låg", "medel", "hög"]
+
+var player
+var hud
+var env: Environment
+var sun: DirectionalLight3D
+var lamp: OmniLight3D
+var targets: Array = []
+var wood_target: Node3D
+var wall_target: Node3D
+var aim_targets: Array = []
+var ground_guns: Array = []       # vapen på marken: {node, clip, reserve}
+var map_gun_spots: Array = []     # [plats, vridning] för banans vapen
+var on_aim := true
+var menu
+var pause
+var profile
+
+const AIM := Vector3(0, 0, 100)    # aim-banans mitt
+const AIM_SPAWN := Vector3(-3.0, 0.43, 111.25)
+const TEST_SPAWN := Vector3(-9, 0.02, 6)
+var quality := 1
+var _quality_manual := false
+var _fps_time := 0.0
+var _fps_frames := 0
+var _warmup := 2.0
+var _grid: Shader = preload("res://grid.gdshader")
+var net                            # nätverket (net.gd), finns både på servern och hos klienterna
+var remotes := {}                  # andra spelare: id -> remote_player.gd
+var _server := false
+var _bot := false                  # testverktyg: --bot springer i cirkel
+
+
+func _ready() -> void:
+	net = preload("res://net.gd").new()
+	net.name = "Net"
+	add_child(net)
+	var uargs := OS.get_cmdline_user_args()
+	if "--server" in uargs:
+		_start_server(uargs)
+		return
+	_build_environment()
+	_build_level()
+
+	player = preload("res://player.gd").new()
+	player.name = "Player"
+	add_child(player)
+
+	_spawn_target(Vector3(8, 0, 6.5), 200.0)
+	_spawn_target(Vector3(3.5, 0, 3.5), 120.0, Vector3(0, 0, 3))
+	_spawn_target(Vector3(9, 0, -6.5), 180.0)
+	_spawn_target(Vector3(8.5, 2.7, -7), 180.0)
+	_spawn_target(Vector3(-9.5, 0, -3), 90.0)
+	# testhallen: tavlor bakom träskivan och betongväggen
+	wood_target = _spawn_target(Vector3(-21, 0, 0), 90.0)
+	wall_target = _spawn_target(Vector3(-21, 0, 4), 90.0)
+	_build_aim_map()
+	_bake_static()
+	player.weapon.dropped.connect(_on_gun_dropped)
+	_go_to_map(true)
+
+	hud = preload("res://hud.gd").new()
+	add_child(hud)
+	hud.setup(player, self)
+
+	_apply_quality()
+
+	menu = preload("res://menu.gd").new()
+	add_child(menu)
+	menu.start_pressed.connect(_on_start)
+	pause = preload("res://pause.gd").new()
+	add_child(pause)
+	pause.resume_pressed.connect(_resume)
+	pause.main_menu_pressed.connect(func() -> void: pause.hide(); _open_menu())
+	pause.sensitivity_changed.connect(_set_sensitivity)
+	profile = preload("res://profile.gd").new()
+	add_child(profile)
+	profile.changed.connect(_on_profile_changed)
+	profile.closed.connect(_on_profile_closed)
+	menu.profile_pressed.connect(_open_profile)
+	menu.join_pressed.connect(_join)
+	net.connected.connect(_on_net_connected)
+	net.connect_failed.connect(_on_net_failed)
+	net.disconnected.connect(_on_net_lost)
+	net.player_joined.connect(_on_remote_joined)
+	net.player_left.connect(_on_remote_left)
+	net.player_state.connect(_on_remote_state)
+	_load_settings()
+
+	var args := OS.get_cmdline_user_args()
+	if "--selftest" in args or "--shot" in args:
+		menu.hide()
+		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+		var st = load("res://selftest.gd").new()
+		st.main = self
+		st.shot_only = "--shot" in args
+		add_child(st)
+	elif "--menushot" in args:
+		_open_menu()
+		_menu_shot.call_deferred()
+	else:
+		_open_menu()
+		# testverktyg: --join=adress (och --bot) ansluter direkt, på webben ?join=adress
+		var auto_join := ""
+		for a in args:
+			if a.begins_with("--join="):
+				auto_join = a.substr(7)
+		_bot = "--bot" in args
+		if OS.has_feature("web"):
+			var q := str(JavaScriptBridge.eval("new URLSearchParams(location.search).get('join') || ''", true))
+			if q != "" and q != "null":
+				auto_join = q
+		if OS.has_feature("web"):
+			await _warm_shaders()
+		elif auto_join == "":      # på webben får man alltid senaste versionen
+			var upd = preload("res://update.gd").new()
+			upd.menu = menu
+			add_child(upd)
+		if auto_join != "":
+			menu.set_address(auto_join)
+			_join(auto_join)
+
+
+## Webbläsaren (Chrome på Windows) behöver flera sekunder för att bygga
+## shadern för varje nytt material första gången det syns, och spelet står
+## still under tiden. Därför ritas alla material en gång, pyttesmå bakom
+## startskärmen, innan man kan trycka START. Webbläsaren sparar resultatet,
+## så nästa gång går det fort.
+func _warm_shaders() -> void:
+	menu.set_loading(true)
+	# Visa startskärmen först. Godots laddningsbild ligger annars kvar ovanpå
+	# tills förvärmningen är klar, så den tas bort här direkt.
+	JavaScriptBridge.eval("var s = document.getElementById('status'); if (s) s.remove();", true)
+	# låt webbläsaren hinna rita menyn innan det börjar hacka
+	await get_tree().create_timer(0.5).timeout
+	var mats := {}
+	_collect_materials(self, mats)
+	var w = player.weapon
+	mats[w._shell_mat] = true
+	mats[w._hole_mat] = true
+	if _spray == null:
+		_build_spray()
+		_spray.visible = false
+	mats[_spray_mat] = true
+	# Ett material per bildruta, så att sidan hinner uppdateras mellan varje.
+	# Kameran ser bara ett eget lager under tiden; annars ritas hela banan
+	# och alla dess material byggs i en och samma bildruta.
+	const WARM_LAYER := 1 << 19
+	var cam: Camera3D = player.camera
+	var old_mask := cam.cull_mask
+	cam.cull_mask = WARM_LAYER
+	# solen måste synas för kameran, annars byggs varianter utan sol
+	sun.layers |= WARM_LAYER
+	get_viewport().disable_3d = false
+	var box := BoxMesh.new()
+	box.size = Vector3.ONE * 0.01
+	for m in mats:
+		var mi := MeshInstance3D.new()
+		mi.mesh = box
+		mi.material_override = m
+		mi.layers = WARM_LAYER
+		add_child(mi)
+		for i in 2:
+			mi.global_transform = Transform3D(Basis(), cam.global_position - cam.global_basis.z * 0.5)
+			await get_tree().process_frame
+		mi.queue_free()
+	# texter: skadesiffran som flyger upp vid träff och lådornas etiketter
+	for popup in [true, false]:
+		var l := Label3D.new()
+		l.text = "26u"
+		l.font_size = 48 if popup else 64
+		l.outline_size = 10 if popup else 8
+		if popup:
+			l.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+			l.no_depth_test = true
+			l.fixed_size = true
+			l.pixel_size = 0.0008
+		else:
+			l.pixel_size = 0.004
+		l.layers = WARM_LAYER
+		add_child(l)
+		for i in 2:
+			l.global_transform = Transform3D(cam.global_basis, cam.global_position - cam.global_basis.z * 0.5)
+			await get_tree().process_frame
+		l.queue_free()
+	cam.cull_mask = old_mask
+	sun.layers &= ~WARM_LAYER
+	get_viewport().disable_3d = menu.visible
+	menu.set_loading(false)
+
+
+func _collect_materials(n: Node, out: Dictionary) -> void:
+	if n is GeometryInstance3D and n.material_override:
+		out[n.material_override] = true
+	if n is MeshInstance3D and n.mesh:
+		for i in n.mesh.get_surface_count():
+			var m: Material = n.mesh.surface_get_material(i)
+			if m:
+				out[m] = true
+	for c in n.get_children():
+		_collect_materials(c, out)
+
+
+func _open_menu() -> void:
+	if net.online():
+		net.leave()
+		_clear_remotes()
+		menu.set_status("")
+	menu.open(0 if on_aim else 1)
+	# startskärmen täcker hela bilden, så 3D-världen behöver inte ritas
+	get_viewport().disable_3d = true
+	player.input_enabled = false
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+
+
+func _on_start(map_index: int) -> void:
+	menu.hide()
+	get_viewport().disable_3d = false
+	_go_to_map(map_index == 0)
+	player.weapon.prewarm()
+	player.input_enabled = true
+	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+
+
+func _menu_shot() -> void:
+	# Utvecklarverktyg: spara en bild av startskärmen (--menushot --out=mapp).
+	var out := OS.get_user_data_dir()
+	for a in OS.get_cmdline_user_args():
+		if a.begins_with("--out="):
+			out = a.substr(6)
+	for i in 10:
+		await get_tree().process_frame
+	await RenderingServer.frame_post_draw
+	get_viewport().get_texture().get_image().save_png(out + "/menu.png")
+	get_tree().quit()
+
+
+func quality_name() -> String:
+	return QUALITY_NAMES[quality]
+
+
+func _go_to_map(aim: bool) -> void:
+	on_aim = aim
+	player.spawn_pos = AIM_SPAWN if aim else TEST_SPAWN
+	player.spawn_yaw = 0.0 if aim else -60.0
+	player.global_position = player.spawn_pos
+	player.yaw = player.spawn_yaw
+	player.pitch = 0.0
+	player.reset_state()
+	# Ny start: vapnen ligger på sina platser igen och man har ett fullt AK.
+	for g: Dictionary in ground_guns:
+		g.node.queue_free()
+	ground_guns.clear()
+	for s: Array in map_gun_spots:
+		_spawn_map_gun(s[0], s[1])
+	player.weapon.reset_loadout()
+
+
+func _physics_process(dt: float) -> void:
+	if _server:
+		return
+	if net.online() and not menu.visible:
+		net.send_state(dt, player.global_position, player.yaw, player.pitch, player.ducked)
+	if _bot:
+		player.cmd_forward = 1.0
+		player.yaw += 1.2
+	# Gå över ett vapen som ligger still för att plocka upp det. Som i CS går
+	# det bara när man inte redan har ett sådant (AK eller pistol), och ett
+	# kastat vapen måste ha landat.
+	var w = player.weapon
+	if w.drop_left > 0.0:
+		return
+	for g: Dictionary in ground_guns:
+		var n: Node3D = g.node
+		if w.owned[g.kind] or w._time < g.get("ready_at", 0.0) \
+				or (n is RigidBody3D and n.linear_velocity.length() > 0.3):
+			continue
+		var d: Vector3 = player.global_position - n.global_position
+		if Vector2(d.x, d.z).length() < 0.9 and absf(d.y) < 1.1:
+			ground_guns.erase(g)
+			n.queue_free()
+			w.give(g.kind, g.clip, g.reserve)
+			return
+
+
+func _on_gun_dropped(xform: Transform3D, vel: Vector3, clip: int, reserve: int, kind: int) -> void:
+	var rb := RigidBody3D.new()
+	rb.collision_layer = 2        # som hylsorna: varken spelaren eller kulor krockar
+	rb.collision_mask = 1
+	rb.mass = 3.5
+	rb.continuous_cd = true
+	rb.angular_damp = 1.5
+	var pm := PhysicsMaterial.new()
+	pm.friction = 0.9
+	pm.bounce = 0.15
+	rb.physics_material_override = pm
+	var shape := CollisionShape3D.new()
+	var box := BoxShape3D.new()
+	box.size = Vector3(0.82, 0.07, 0.09) if kind == 1 else Vector3(0.2, 0.04, 0.05)
+	shape.shape = box
+	shape.position = Vector3(0, 0, 0)
+	shape.rotation.y = deg_to_rad(90)   # geväret ligger längs x; pipan framåt (-z)
+	rb.add_child(shape)
+	var vis := _gun_model() if kind == 1 else _glock_model()
+	vis.rotation.y = deg_to_rad(90)
+	rb.add_child(vis)
+	add_child(rb)
+	rb.global_transform = xform
+	rb.linear_velocity = vel
+	rb.angular_velocity = Vector3.UP * randf_range(-1.0, 1.0)
+	# kan plockas upp först när det har landat, och tidigast efter 0,6 s
+	ground_guns.append({"node": rb, "clip": clip, "reserve": reserve, "kind": kind,
+		"ready_at": player.weapon._time + 0.6})
+	# högst 12 kastade vapen ligger kvar
+	var thrown := ground_guns.filter(func(g: Dictionary) -> bool: return g.node is RigidBody3D)
+	if thrown.size() > 12:
+		thrown[0].node.queue_free()
+		ground_guns.erase(thrown[0])
+
+
+func _unhandled_input(event: InputEvent) -> void:
+	if _server:
+		return
+	if event is InputEventKey and event.pressed and not event.echo:
+		match event.physical_keycode:
+			KEY_ESCAPE:
+				# på webben släpper Esc alltid musen, så där stänger man menyn med FORTSÄTT
+				if pause.visible and not OS.has_feature("web"):
+					_resume()
+				elif not menu.visible:
+					_open_pause()
+			KEY_T:
+				if not menu.visible and player.input_enabled:
+					spray()
+			KEY_F4:
+				if not net.online():
+					_go_to_map(not on_aim)
+			KEY_F3:
+				quality = (quality + 1) % 3
+				_quality_manual = true
+				_apply_quality()
+			KEY_F11:
+				var full := DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_FULLSCREEN
+				DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED if full else DisplayServer.WINDOW_MODE_FULLSCREEN)
+	elif event is InputEventMouseButton and event.pressed and Input.mouse_mode != Input.MOUSE_MODE_CAPTURED and not menu.visible and not pause.visible:
+		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+
+
+func _process(dt: float) -> void:
+	if _server:
+		return
+	_web_pointer_lock()
+	# Om datorn inte orkar hålla flytet sänks grafiknivån automatiskt ett steg.
+	# På webben byter vi aldrig nivå av oss själva: bytet bygger om shaders
+	# och buffertar, vilket fryser spelet en lång stund i webbläsaren.
+	if _quality_manual or quality == 0 or OS.has_feature("web"):
+		return
+	if menu.visible or pause.visible:
+		# mät bara när man spelar
+		_warmup = 2.0
+		return
+	if _warmup > 0.0:
+		_warmup -= dt
+		return
+	_fps_time += dt
+	_fps_frames += 1
+	if _fps_time >= 3.0:
+		var fps := _fps_frames / _fps_time
+		_fps_time = 0.0
+		_fps_frames = 0
+		if fps < 55.0:
+			quality -= 1
+			_warmup = 2.0
+			_apply_quality()
+
+
+func _apply_quality() -> void:
+	var vp := get_viewport()
+	var high := quality == 2
+	var low := quality == 0
+	vp.msaa_3d = Viewport.MSAA_4X if high else (Viewport.MSAA_DISABLED if low else Viewport.MSAA_2X)
+	vp.scaling_3d_scale = 0.75 if low else 1.0
+	env.ssao_enabled = not low
+	env.glow_enabled = not low
+	env.ssil_enabled = high
+	env.sdfgi_enabled = high
+	env.volumetric_fog_enabled = high
+	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_ORTHOGONAL if low else DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS
+	sun.light_angular_distance = 0.0 if low else 0.8
+	lamp.shadow_enabled = not low
+	if OS.has_feature("web"):
+		# webbens renderare (WebGL 2) har inte de här effekterna
+		env.sdfgi_enabled = false
+		env.ssil_enabled = false
+		env.ssao_enabled = false
+		env.volumetric_fog_enabled = false
+		# Solens skuggor halverar bildfrekvensen i WebGL oavsett upplösning,
+		# så i webbläsaren finns de bara på nivå HÖG (F3). Då räcker ett
+		# skuggsteg (banan är liten), och lampan får inga skuggor alls.
+		sun.shadow_enabled = high
+		# lägre 3D-upplösning kräver en extra bildbuffert och uppskalning,
+		# vilket i WebGL kostar mer än det sparar
+		vp.scaling_3d_scale = 1.0
+		sun.directional_shadow_mode = DirectionalLight3D.SHADOW_ORTHOGONAL
+		sun.directional_shadow_max_distance = 40.0
+		lamp.shadow_enabled = false
+		# Punktljus (OmniLight) kräver egna shadervarianter som tar runt fem
+		# sekunder per material att länka i Chrome på Windows, och spelet står
+		# still under tiden. Därför finns inga punktljus alls på webben.
+		lamp.visible = false
+
+
+func _build_environment() -> void:
+	env = Environment.new()
+	var sky_mat := ProceduralSkyMaterial.new()
+	sky_mat.sky_top_color = Color(0.22, 0.42, 0.75)
+	sky_mat.sky_horizon_color = Color(0.72, 0.78, 0.84)
+	sky_mat.ground_bottom_color = Color(0.2, 0.18, 0.16)
+	sky_mat.ground_horizon_color = Color(0.72, 0.78, 0.84)
+	sky_mat.sun_angle_max = 25.0
+	var sky := Sky.new()
+	sky.sky_material = sky_mat
+	env.background_mode = Environment.BG_SKY
+	env.sky = sky
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
+	env.ambient_light_color = Color(0.62, 0.6, 0.58)
+	env.ambient_light_sky_contribution = 0.35
+	env.ambient_light_energy = 0.9
+	env.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
+	env.tonemap_mode = Environment.TONE_MAPPER_FILMIC
+	env.tonemap_white = 6.0
+	env.ssao_radius = 1.2
+	env.ssao_intensity = 2.2
+	env.glow_intensity = 0.5
+	env.glow_bloom = 0.05
+	env.fog_enabled = true
+	env.fog_density = 0.0035
+	env.fog_light_color = Color(0.75, 0.8, 0.86)
+	env.fog_sun_scatter = 0.25
+	env.volumetric_fog_density = 0.012
+	env.sdfgi_use_occlusion = true
+	var we := WorldEnvironment.new()
+	we.environment = env
+	add_child(we)
+
+	sun = DirectionalLight3D.new()
+	sun.rotation_degrees = Vector3(-48.0, -140.0, 0)
+	sun.light_color = Color(1.0, 0.95, 0.86)
+	sun.light_energy = 1.25
+	sun.shadow_enabled = true
+	sun.directional_shadow_max_distance = 70.0
+	sun.shadow_bias = 0.04
+	add_child(sun)
+
+	# varm lampa under plattformen
+	lamp = OmniLight3D.new()
+	lamp.position = Vector3(8.6, 2.05, -6.6)
+	lamp.light_color = Color(1.0, 0.72, 0.42)
+	lamp.light_energy = 2.2
+	lamp.omni_range = 8.0
+	lamp.shadow_enabled = true
+	add_child(lamp)
+
+
+func _mat(base: Color, cell := 1.0, rough := 0.85, metal := 0.0) -> ShaderMaterial:
+	var m := ShaderMaterial.new()
+	m.shader = _grid
+	m.set_shader_parameter("base_color", base)
+	m.set_shader_parameter("line_color", base.darkened(0.45))
+	m.set_shader_parameter("cell", cell)
+	m.set_shader_parameter("roughness_v", rough)
+	m.set_shader_parameter("metallic_v", metal)
+	return m
+
+
+func _box(center: Vector3, size: Vector3, mat: Material, rot_z_deg := 0.0, surface := "", rot_y_deg := 0.0) -> StaticBody3D:
+	var body := StaticBody3D.new()
+	body.position = center
+	body.rotation.z = deg_to_rad(rot_z_deg)
+	body.rotation.y = deg_to_rad(rot_y_deg)
+	if surface != "":
+		body.set_meta("material", surface)   # för genomslag: wood, metal, concrete ...
+	var cs := CollisionShape3D.new()
+	var shape := BoxShape3D.new()
+	shape.size = size
+	shape.margin = 0.0
+	cs.shape = shape
+	body.add_child(cs)
+	if _baked:
+		var mi := MeshInstance3D.new()
+		var mesh := BoxMesh.new()
+		mesh.size = size
+		mi.mesh = mesh
+		mi.material_override = mat
+		body.add_child(mi)
+	else:
+		# ritas ihop med alla andra block med samma material, se _bake_static()
+		if not _static_batches.has(mat):
+			_static_batches[mat] = []
+		_static_batches[mat].append([body.transform, size])
+	add_child(body)
+	return body
+
+
+# Banan byggs av ett hundratal block. Var och ett som egen mesh blir ett
+# ritanrop per block och skuggsteg, vilket i webbläsaren kostar mest av allt.
+# Blocken står still, så de slås ihop till en mesh per material. Rutmönstret
+# räknas i världskoordinater och ser därför likadant ut.
+var _static_batches := {}
+var _baked := false
+
+
+func _bake_static() -> void:
+	for mat in _static_batches:
+		var st := SurfaceTool.new()
+		for e in _static_batches[mat]:
+			var bm := BoxMesh.new()
+			bm.size = e[1]
+			st.append_from(bm, 0, e[0])
+		var mi := MeshInstance3D.new()
+		mi.mesh = st.commit()
+		mi.material_override = mat
+		add_child(mi)
+	_static_batches.clear()
+	_baked = true
+
+
+# Små modeller av flera block (vapen på marken) blir en mesh med en yta per
+# material. Byggs en gång och delas av alla exemplar.
+var _parts_cache := {}
+
+
+func _parts_mesh(key: String, parts: Array) -> ArrayMesh:
+	if _parts_cache.has(key):
+		return _parts_cache[key]
+	var by_mat := {}
+	for p in parts:
+		if not by_mat.has(p[2]):
+			by_mat[p[2]] = SurfaceTool.new()
+		var bm := BoxMesh.new()
+		bm.size = p[0]
+		by_mat[p[2]].append_from(bm, 0, Transform3D(Basis(), p[1]))
+	var mesh := ArrayMesh.new()
+	for mat in by_mat:
+		by_mat[mat].commit(mesh)
+		mesh.surface_set_material(mesh.get_surface_count() - 1, mat)
+	_parts_cache[key] = mesh
+	return mesh
+
+
+func _crate(pos_xz: Vector2, units: float, mat: Material) -> void:
+	var h := units * U
+	var b := _box(Vector3(pos_xz.x, h * 0.5, pos_xz.y), Vector3(h, h, h) if units >= 40.0 else Vector3(1.0, h, 1.0), mat, 0.0, "wood")
+	var half_depth: float = (h if units >= 40.0 else 1.0) * 0.5
+	for side in [1.0, -1.0]:
+		var l := Label3D.new()
+		l.text = "%du" % int(units)
+		l.font_size = 64
+		l.pixel_size = 0.004
+		l.modulate = Color(1, 1, 1, 0.85)
+		l.outline_size = 8
+		l.position = Vector3(0, 0, side * (half_depth + 0.006))
+		l.rotation.y = 0.0 if side > 0.0 else PI
+		b.add_child(l)
+
+
+func _build_level() -> void:
+	var floor_m := _mat(Color(0.47, 0.46, 0.44), 1.0, 0.9)
+	var wall_m := _mat(Color(0.74, 0.61, 0.43), 2.0, 0.92)
+	var concrete := _mat(Color(0.5, 0.52, 0.55), 1.0, 0.8)
+	var crate_m := _mat(Color(0.6, 0.39, 0.17), 0.4064, 0.7)
+	var accent := _mat(Color(0.8, 0.36, 0.1), 0.5, 0.6)
+	var metal := _mat(Color(0.36, 0.4, 0.44), 0.5, 0.35, 0.7)
+
+	# golv 24 x 18 m och ytterväggar
+	_box(Vector3(0, -0.5, 0), Vector3(26, 1, 20), floor_m)
+	_box(Vector3(0, 3, -9.5), Vector3(26, 6, 1), wall_m)
+	_box(Vector3(0, 3, 9.5), Vector3(26, 6, 1), wall_m)
+	_box(Vector3(12.5, 3, 0), Vector3(1, 6, 20), wall_m)
+	# västra väggen har en dörr (z 0..2) till testhallen
+	_box(Vector3(-12.5, 3, -5), Vector3(1, 6, 10), wall_m)
+	_box(Vector3(-12.5, 3, 6), Vector3(1, 6, 8), wall_m)
+	_box(Vector3(-12.5, 4.1, 1), Vector3(1, 3.8, 2), wall_m)
+
+	# plattform i nordöstra hörnet, 2,7 m upp, med utrymme under
+	_box(Vector3(9, 2.55, -6.5), Vector3(6, 0.3, 5), concrete)
+	_box(Vector3(6.2, 1.2, -4.2), Vector3(0.4, 2.4, 0.4), concrete)
+	_box(Vector3(6.2, 1.2, -6.8), Vector3(0.4, 2.4, 0.4), concrete)
+
+	# ramp upp till plattformen (24 graders lutning)
+	var ang := rad_to_deg(atan2(2.7, 6.0))
+	var n := Vector2(-sin(deg_to_rad(ang)), cos(deg_to_rad(ang)))
+	_box(Vector3(3.0 - n.x * 0.15, 1.35 - n.y * 0.15, -8.0), Vector3(sqrt(36.0 + 7.29), 0.3, 2.0), metal, ang)
+
+	# trappa upp till plattformen: 9 steg om 0,3 m (ca 12 u)
+	for k in range(1, 10):
+		var top := 0.3 * k
+		_box(Vector3(10.5, top * 0.5, -0.6 - 0.4 * k), Vector3(2.0, top, 0.4), concrete)
+
+	# låg mur att ta skydd bakom
+	_box(Vector3(0, 0.5, 2), Vector3(4, 1.0, 0.4), accent)
+
+	# lådor: 32u och 44u går att hoppa upp på, 56u kräver duck-jump, 64u går inte
+	_crate(Vector2(-4.5, -1.5), 32.0, crate_m)
+	_crate(Vector2(-2.6, -1.5), 44.0, crate_m)
+	_crate(Vector2(-0.6, -1.5), 56.0, crate_m)
+	_crate(Vector2(1.6, -1.5), 64.0, crate_m)
+	_crate(Vector2(6.5, 5.0), 64.0, crate_m)
+	_crate(Vector2(5.2, 6.2), 32.0, crate_m)
+
+	# ducktunnel: 1,0 m fri höjd (39 u), man måste ducka
+	_box(Vector3(-6.8, 0.5, -6), Vector3(0.4, 1.0, 2.5), metal)
+	_box(Vector3(-5.2, 0.5, -6), Vector3(0.4, 1.0, 2.5), metal)
+	_box(Vector3(-6.0, 1.2, -6), Vector3(2.0, 0.4, 2.5), metal)
+
+	_build_test_hall(floor_m, wall_m, concrete, metal, crate_m)
+
+
+func _build_test_hall(floor_m: Material, wall_m: Material, concrete: Material, metal: Material, wood: Material) -> void:
+	# Testhallen väster om rummet: x -37..-13, z -9..9.
+	_box(Vector3(-25, -0.5, 0), Vector3(24, 1, 20), floor_m)
+	_box(Vector3(-25, 3, -9.5), Vector3(24, 6, 1), wall_m, 0.0, "concrete")
+	_box(Vector3(-25, 3, 9.5), Vector3(24, 6, 1), wall_m, 0.0, "concrete")
+	_box(Vector3(-37.5, 3, 0), Vector3(1, 6, 20), wall_m, 0.0, "concrete")
+
+	# surframp: 55 grader, för brant att stå på, man glider längs den
+	_box(Vector3(-34, 1.6, 0), Vector3(4.0, 0.4, 16.0), metal, -55.0, "metal")
+
+	# torn med stege på sydsidan, 4 m högt
+	_box(Vector3(-26.5, 2.0, -7.5), Vector3(3, 4, 3), concrete, 0.0, "concrete")
+	_ladder(Vector3(-26.5, 2.15, -5.875), Vector3(1.0, 4.3, 0.25), Vector3(0, 0, 1), metal)
+
+	# spetsigt hörn (30 grader) med spetsen mot norr, för att testa att man inte fastnar
+	var apex := Vector3(-22, 1.0, 8.0)
+	for s: float in [1.0, -1.0]:
+		var a: float = deg_to_rad(15.0) * s
+		var dir := Vector3(sin(a), 0, -cos(a))
+		_box(apex + dir * 1.6, Vector3(0.3, 2.0, 3.2), concrete, 0.0, "concrete", rad_to_deg(-a))
+
+	# skjutbana: tunn träskiva (10 cm) och tjock betongvägg (50 cm) med tavlor bakom
+	_box(Vector3(-19, 1.0, 0), Vector3(0.1, 2.0, 2.0), wood, 0.0, "wood")
+	_box(Vector3(-19, 1.0, 4), Vector3(0.5, 2.0, 2.0), concrete, 0.0, "concrete")
+
+
+# ---------------------------------------------------------------------------
+# Aim-banan (ritad av David): 24 x 24 m, punktsymmetrisk. Lag 1 startar på
+# +z-sidan, lag 2 på -z-sidan. Allt för lag 2 är lag 1 spegelvänt genom mitten.
+# ---------------------------------------------------------------------------
+
+func _build_aim_map() -> void:
+	var o := AIM
+	var floor_m := _mat(Color(0.5, 0.48, 0.44), 1.0, 0.9)
+	var wall_m := _mat(Color(0.56, 0.58, 0.6), 2.0, 0.85)
+	var step_m := _mat(Color(0.4, 0.41, 0.43), 0.5, 0.85)
+	var wood := _mat(Color(0.6, 0.39, 0.17), 0.4064, 0.7)
+	var green := _mat(Color(0.2, 0.4, 0.29), 0.5, 0.6, 0.3)
+
+	_box(o + Vector3(0, -0.5, 0), Vector3(26, 1, 26), floor_m)
+	for s: float in [1.0, -1.0]:
+		_box(o + Vector3(0, 2.5, s * 12.6), Vector3(26, 5, 1), wall_m, 0.0, "concrete")
+		_box(o + Vector3(s * 12.6, 2.5, 0), Vector3(1, 5, 26), wall_m, 0.0, "concrete")
+
+	for s: float in [1.0, -1.0]:
+		var m := func(x: float, y: float, z: float) -> Vector3: return o + Vector3(x * s, y, z * s)
+		# startsida: ett lågt steg (16 u) längs hela kortsidan
+		_box(m.call(0, 8.0 * U, 11.25), Vector3(24.2, 16.0 * U, 1.7), step_m, 0.0, "concrete")
+		# hörnavsats, 32 u, med trappsteg (16 u) mot mitten och mot lådraden
+		_box(m.call(10.2, 16.0 * U, 7.575), Vector3(3.8, 32.0 * U, 5.65), step_m, 0.0, "concrete")
+		_box(m.call(10.2, 8.0 * U, 4.55), Vector3(3.8, 16.0 * U, 0.4), step_m, 0.0, "concrete")
+		_box(m.call(8.1, 8.0 * U, 7.575), Vector3(0.4, 16.0 * U, 5.65), step_m, 0.0, "concrete")
+		# två lådor på avsatsen
+		_aim_crate(m.call(11.08, 32.0 * U, 8.13), Vector2(1.33, 1.33), 44.0, wood)
+		_aim_crate(m.call(9.83, 32.0 * U, 6.17), Vector2(1.5, 1.5), 44.0, wood)
+		# lådraden: [x, z, bredd, djup, höjd i u, grön dubbelhög?]
+		for c in [
+			[-8.54, 5.71, 2.1, 2.1, 64.0, true],
+			[-6.5, 6.33, 2.0, 1.83, 64.0, false],
+			[-5.0, 6.75, 1.0, 1.0, 32.0, false],
+			[-1.75, 6.33, 2.0, 1.83, 64.0, false],
+			[0.25, 5.71, 2.0, 2.1, 64.0, true],
+			[1.75, 6.75, 1.0, 1.0, 32.0, false],
+			[4.63, 6.08, 2.08, 2.0, 64.0, false],
+			[6.54, 6.38, 1.75, 1.6, 64.0, false],
+		]:
+			var base: Vector3 = m.call(c[0], 0.0, c[1])
+			if c[5]:
+				_aim_crate(base, Vector2(c[2], c[3]), c[4], green, "metal")
+				_aim_crate(base + Vector3(0, c[4] * U, 0), Vector2(c[2], c[3]) * 0.94, c[4], green, "metal")
+			else:
+				_aim_crate(base, Vector2(c[2], c[3]), c[4], wood)
+		# vapen på marken framför startsidan
+		for x: float in [-8.8, -6.2, -3.5, -0.75, 2.0, 4.67, 7.33]:
+			_ak_prop(m.call(x, 0.0, 8.75), 70.0 if s > 0.0 else 250.0)
+
+	# tavlor på lag 2:s sida att öva på
+	aim_targets.append(_spawn_target(o + Vector3(4.0, 0, -4.2), 0.0))
+	aim_targets.append(_spawn_target(o + Vector3(-3.2, 0, -7.6), 0.0))
+	aim_targets.append(_spawn_target(o + Vector3(-10.2, 32.0 * U, -7.0), 0.0))
+	aim_targets.append(_spawn_target(o + Vector3(0, 0, -1.5), 0.0, Vector3(6, 0, 0)))
+
+
+func _aim_crate(bottom: Vector3, size: Vector2, units: float, mat: Material, surface := "wood") -> void:
+	var h := units * U
+	_box(bottom + Vector3(0, h * 0.5, 0), Vector3(size.x, h, size.y), mat, 0.0, surface)
+
+
+func _ak_prop(pos: Vector3, yaw_deg: float) -> void:
+	# Ett AK som ligger på banan från start. Läggs ut på nytt vid varje start.
+	map_gun_spots.append([pos, yaw_deg])
+
+
+func _spawn_map_gun(pos: Vector3, yaw_deg: float) -> void:
+	var root := _gun_model()
+	root.position = pos + Vector3(0, 0.03, 0)
+	root.rotation.y = deg_to_rad(yaw_deg)
+	add_child(root)
+	ground_guns.append({"node": root, "clip": 30, "reserve": 90, "kind": 1})
+
+
+func _gun_model() -> Node3D:
+	# Enkelt AK i världen, längs x-axeln med pipan åt +x.
+	var root := Node3D.new()
+	var metal := StandardMaterial3D.new()
+	metal.albedo_color = Color(0.07, 0.07, 0.08)
+	metal.metallic = 0.85
+	metal.roughness = 0.42
+	var wood := StandardMaterial3D.new()
+	wood.albedo_color = Color(0.42, 0.21, 0.08)
+	wood.roughness = 0.55
+	var mi := MeshInstance3D.new()
+	mi.mesh = _parts_mesh("ak", [
+		[Vector3(0.5, 0.05, 0.05), Vector3(0.05, 0, 0), metal],     # låda och pipa
+		[Vector3(0.22, 0.045, 0.06), Vector3(-0.32, -0.005, 0), wood], # kolv
+		[Vector3(0.18, 0.05, 0.055), Vector3(0.18, 0, 0), wood],     # handskydd
+		[Vector3(0.07, 0.03, 0.16), Vector3(-0.02, -0.01, 0.09), metal], # magasin (liggande)
+	])
+	root.add_child(mi)
+	return root
+
+
+func _ladder(center: Vector3, size: Vector3, normal: Vector3, mat: Material) -> void:
+	# Stegen är en volym man kan klättra i (som func_ladder), plus pinnar att se.
+	var area := Area3D.new()
+	area.position = center
+	area.set_meta("ladder_normal", normal)
+	var cs := CollisionShape3D.new()
+	var shape := BoxShape3D.new()
+	shape.size = size
+	cs.shape = shape
+	area.add_child(cs)
+	add_child(area)
+	var rung := BoxMesh.new()
+	rung.size = Vector3(size.x, 0.04, 0.04)
+	var y := -size.y * 0.5 + 0.2
+	while y < size.y * 0.5 - 0.3:
+		var mi := MeshInstance3D.new()
+		mi.mesh = rung
+		mi.material_override = mat
+		mi.position = Vector3(0, y, 0)
+		area.add_child(mi)
+		y += 0.3
+	for sx in [-0.5, 0.5]:
+		var rail := MeshInstance3D.new()
+		var rm := BoxMesh.new()
+		rm.size = Vector3(0.05, size.y, 0.05)
+		rail.mesh = rm
+		rail.material_override = mat
+		rail.position = Vector3(sx * size.x, 0, 0)
+		area.add_child(rail)
+
+
+func _spawn_target(pos: Vector3, yaw_deg: float, patrol := Vector3.ZERO) -> Node3D:
+	var t = preload("res://target.gd").new()
+	t.position = pos
+	t.rotation.y = deg_to_rad(yaw_deg)
+	t.patrol = patrol
+	add_child(t)
+	targets.append(t)
+	return t
+
+
+# --- spray (T): fisklogon på väggen, som spraylogos i 1.6 ---
+const SPRAY_RANGE := 128.0 * 0.0254   # samma räckvidd som originalet (128 enheter)
+const SPRAY_SIZE := 0.95              # meter
+var _spray: MeshInstance3D            # bara en spray åt gången, den gamla flyttas
+var _spray_mat: StandardMaterial3D
+var _spray_sound: AudioStreamPlayer
+var _spray_next := 0.0
+
+
+func spray() -> bool:
+	var now := Time.get_ticks_msec() / 1000.0
+	if now < _spray_next:
+		return false
+	var eye: Vector3 = player.eye_position()
+	var fwd: Vector3 = -player.camera.global_basis.z
+	var q := PhysicsRayQueryParameters3D.create(eye, eye + fwd * SPRAY_RANGE, 1)
+	q.exclude = [player.get_rid()]
+	var hit := get_world_3d().direct_space_state.intersect_ray(q)
+	# bara på banan (väggar, golv, lådor), inte på tavlorna som rör sig
+	if hit.is_empty() or not (hit.collider is StaticBody3D) or hit.collider.has_meta("target"):
+		return false
+	if _spray == null:
+		_build_spray()
+	var n: Vector3 = hit.normal
+	# på väggar står loggan upprätt; på golv och tak pekar den bort från spelaren
+	var up := Vector3.UP
+	if absf(n.dot(Vector3.UP)) > 0.7:
+		up = Vector3(fwd.x, 0, fwd.z).normalized()
+		if up.length() < 0.1:
+			up = Vector3.FORWARD
+	_spray.global_transform = Transform3D(Basis.looking_at(-n, up), hit.position + n * 0.006)
+	_spray.visible = true
+	_spray_sound.play()
+	_spray_next = now + 1.0
+	return true
+
+
+func _build_spray() -> void:
+	var img := Image.new()
+	# samma kontur som logo_icon.svg (inbäddad så att den följer med i exporten)
+	var svg := '<svg xmlns="http://www.w3.org/2000/svg" viewBox="61 63 390 386"><path d="M73 256C73 150 140 75 196 75C262 75 318 186 357 224L439 87L439 425L357 288C318 326 262 437 196 437C140 437 73 362 73 256Z" fill="none" stroke="#D2E36E" stroke-width="14" stroke-linejoin="round" stroke-linecap="round"/></svg>'
+	img.load_svg_from_string(svg, 256.0 / 390.0)
+	_spray_mat = StandardMaterial3D.new()
+	_spray_mat.albedo_texture = ImageTexture.create_from_image(img)
+	_spray_mat.albedo_color = Color(1, 1, 1, 0.9)
+	_spray_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	_spray_mat.roughness = 0.9
+	_spray_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	if OS.has_feature("web"):
+		# en belyst dubbelsidig yta blir en egen shader som tar sekunder att
+		# bygga i webbläsaren; obelyst och enkelsidig går på ett ögonblick
+		# (loggan pekar alltid ut från ytan, så baksidan syns aldrig)
+		_spray_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		_spray_mat.cull_mode = BaseMaterial3D.CULL_BACK
+	_spray = MeshInstance3D.new()
+	var qm := QuadMesh.new()
+	qm.size = Vector2(SPRAY_SIZE, SPRAY_SIZE * float(img.get_height()) / img.get_width())
+	_spray.mesh = qm
+	_spray.material_override = _spray_mat
+	_spray.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(_spray)
+	# sprayljud: brus som klingar av
+	var rate := 22050
+	var count := int(rate * 0.45)
+	var data := PackedByteArray()
+	data.resize(count * 2)
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 99
+	var hp := 0.0
+	var last := 0.0
+	for i in count:
+		var t := float(i) / rate
+		var nz := rng.randf_range(-1.0, 1.0)
+		hp = 0.7 * (hp + nz - last)      # högpass: väsande
+		last = nz
+		var env := minf(t / 0.03, 1.0) * exp(-t * 4.0)
+		data.encode_s16(i * 2, int(clampf(hp * env * 0.5, -1.0, 1.0) * 30000.0))
+	var w := AudioStreamWAV.new()
+	w.format = AudioStreamWAV.FORMAT_16_BITS
+	w.mix_rate = rate
+	w.data = data
+	_spray_sound = AudioStreamPlayer.new()
+	_spray_sound.stream = w
+	_spray_sound.volume_db = -10.0
+	add_child(_spray_sound)
+
+
+# --- Esc-menyn och inställningar ---
+const SETTINGS := "user://settings.cfg"
+
+
+func _open_pause() -> void:
+	pause.open(player.sensitivity)
+	player.input_enabled = false
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+
+
+func _resume() -> void:
+	pause.hide()
+	player.input_enabled = true
+	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+
+
+func _set_sensitivity(v: float) -> void:
+	player.sensitivity = v
+	_save_settings()
+
+
+func _load_settings() -> void:
+	var cfg := ConfigFile.new()
+	if cfg.load(SETTINGS) == OK:
+		player.sensitivity = clampf(cfg.get_value("mus", "sensitivity", player.sensitivity), 0.25, 10.0)
+		crosshair = clampi(cfg.get_value("sikte", "farg", 0), 0, profile.CROSSHAIRS.size() - 1)
+		player_name = str(cfg.get_value("profil", "namn", player_name))
+		menu.set_address(str(cfg.get_value("online", "adress", "")))
+	_apply_profile()
+
+
+func _save_settings() -> void:
+	var cfg := ConfigFile.new()
+	cfg.load(SETTINGS)
+	cfg.set_value("mus", "sensitivity", player.sensitivity)
+	cfg.set_value("sikte", "farg", crosshair)
+	cfg.set_value("profil", "namn", player_name)
+	cfg.set_value("online", "adress", menu.get_address())
+	cfg.save(SETTINGS)
+
+
+# --- online ---
+
+func _start_server(uargs: PackedStringArray) -> void:
+	# Servern är samma program utan grafik: counterfish.exe --headless -- --server
+	_server = true
+	Engine.max_fps = 120             # snurra inte för fullt i onödan
+	var port: int = net.DEFAULT_PORT
+	for a in uargs:
+		if a.begins_with("--port="):
+			port = int(a.substr(7))
+	if net.host(port) != OK:
+		push_error("Kunde inte öppna port %d" % port)
+		get_tree().quit(1)
+
+
+func _join(address: String) -> void:
+	net.set_my_name(player_name)
+	menu.set_status("Ansluter …")
+	menu.set_joining(true)
+	_save_settings()
+	if net.join(address) != OK:
+		menu.set_joining(false)
+
+
+func _on_net_connected() -> void:
+	menu.set_joining(false)
+	menu.set_status("")
+	menu.hide()
+	get_viewport().disable_3d = false
+	_go_to_map(true)
+	# startplats: lag 1 på ena kortsidan, lag 2 spegelvänt på andra
+	var offsets := [0.0, 2.0, -2.0, 4.0, -4.0, 6.0, -6.0, 8.0]
+	var p := AIM_SPAWN + Vector3(offsets[net.my_slot % offsets.size()], 0, 0)
+	var yaw := 0.0
+	if net.my_team == 2:
+		p = Vector3(2.0 * AIM.x - p.x, p.y, 2.0 * AIM.z - p.z)
+		yaw = 180.0
+	player.spawn_pos = p
+	player.spawn_yaw = yaw
+	player.global_position = p
+	player.yaw = yaw
+	player.reset_state()
+	player.weapon.prewarm()
+	player.input_enabled = true
+	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+
+
+func _on_net_failed(reason: String) -> void:
+	menu.set_joining(false)
+	menu.set_status(reason, true)
+
+
+func _on_net_lost(reason: String) -> void:
+	_clear_remotes()
+	pause.hide()
+	_open_menu()
+	menu.set_status(reason, true)
+
+
+func _on_remote_joined(id: int, pname: String, team: int) -> void:
+	if remotes.has(id):
+		return
+	var r = preload("res://remote_player.gd").new()
+	r.pname = pname
+	r.team = team
+	add_child(r)
+	remotes[id] = r
+
+
+func _on_remote_left(id: int) -> void:
+	if remotes.has(id):
+		remotes[id].queue_free()
+		remotes.erase(id)
+
+
+func _on_remote_state(id: int, pos: Vector3, yaw: float, pitch: float, ducked: bool) -> void:
+	if remotes.has(id):
+		remotes[id].push_state(pos, yaw, pitch, ducked)
+
+
+func _clear_remotes() -> void:
+	for r in remotes.values():
+		r.queue_free()
+	remotes.clear()
+
+
+# --- profilen (ikonen på startskärmen) ---
+var player_name := "Spelare"
+var crosshair := 0
+
+
+func _open_profile() -> void:
+	menu.blocked = true
+	profile.open(player_name, player.sensitivity, crosshair)
+
+
+func _on_profile_changed(n: String, sens: float, xhair: int) -> void:
+	player_name = n if n != "" else "Spelare"
+	player.sensitivity = sens
+	crosshair = xhair
+	_apply_profile()
+	_save_settings()
+
+
+func _on_profile_closed() -> void:
+	menu.blocked = false
+
+
+func _apply_profile() -> void:
+	hud.player_name = player_name
+	hud.cross_color = profile.CROSSHAIRS[crosshair][1]
+	menu.set_player_name(player_name)
+
+
+func _glock_model() -> Node3D:
+	# Glock i världen, längs x-axeln med pipan åt +x.
+	var root := Node3D.new()
+	var dark := StandardMaterial3D.new()
+	dark.albedo_color = Color(0.09, 0.09, 0.1)
+	dark.roughness = 0.6
+	var mi := MeshInstance3D.new()
+	mi.mesh = _parts_mesh("glock", [
+		[Vector3(0.19, 0.034, 0.03), Vector3(0.02, 0.012, 0), dark],    # slide och ram
+		[Vector3(0.05, 0.03, 0.1), Vector3(-0.05, -0.002, 0.05), dark], # greppet (liggande)
+	])
+	root.add_child(mi)
+	return root
+
+
+# --- webbläsaren ---
+var _had_capture := false
+
+
+func _web_pointer_lock() -> void:
+	# I webbläsaren tar Esc alltid tillbaka musen (pointer lock) utan att
+	# spelet får säga nej. När det händer mitt i spelet öppnas Esc-menyn.
+	if not OS.has_feature("web") or menu.visible or pause.visible or not player.input_enabled:
+		_had_capture = false
+		return
+	if Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
+		_had_capture = true
+	elif _had_capture:
+		_had_capture = false
+		_open_pause()
+

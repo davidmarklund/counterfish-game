@@ -1,0 +1,31 @@
+# Spelservern och en liten uppdaterare. Uppdateraren kollar var femte minut
+# om det finns en ny version av servern (byggs av GitHub vid varje push)
+# och startar i så fall om servern med den.
+#
+#   docker compose up -d        starta
+#   docker compose logs -f      se vad som händer
+#   docker compose down         stoppa
+
+name: counterfish
+
+services:
+  server:
+    image: ghcr.io/davidmarklund/counterfish-server:latest
+    restart: unless-stopped
+    ports:
+      - "27015:27015/tcp"
+
+  uppdaterare:
+    image: docker:cli
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./docker-compose.yml:/compose/docker-compose.yml:ro
+    working_dir: /compose
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        while true; do
+          sleep 300
+          docker compose pull -q server && docker compose up -d server
+        done
