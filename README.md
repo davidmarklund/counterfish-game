@@ -34,7 +34,11 @@ Självtest: `godot --path . -- --selftest`, som ska sluta med `KLART, fel: 0`.
 
 ## Spela online
 
-En server tar emot alla spelare över WebSocket på TCP-port 27015. I menyn skriver man serverns adress under ONLINE och trycker Anslut.
+Det finns en server som alla hamnar på. Den tar emot spelarna över WebSocket på TCP-port 27015. I menyn trycker man SPELA ONLINE.
+
+Servern talar en gång i minuten om för Cloudflare-workern `counterfish` (mappen `worker/`) var den finns, och spelet frågar workern. Under knappen står om servern är igång och hur många som spelar. Servern behöver miljövariabeln `COUNTERFISH_KEY`, samma nyckel som workerns hemlighet `SERVER_KEY`. Workern sparar IP-adressen som servern hör av sig från. Står servern bakom en tunnel eller domän sätts adressen i stället med `COUNTERFISH_ADDRESS=wss://...`.
+
+För test går det fortfarande att ansluta direkt med `--join=adress` (på webben `?join=adress`).
 
 Exe-spelare kan ansluta direkt till en IP-adress. Webbversionen ligger på https och kan därför bara ansluta till en säker adress (`wss://` eller `https://`). Det kräver en domän med certifikat eller en Cloudflare-tunnel framför servern.
 
@@ -42,7 +46,7 @@ Exe-spelare kan ansluta direkt till en IP-adress. Webbversionen ligger på https
 
 Varje push till `main` bygger en ny serverversion på GitHub. Den läggs på `ghcr.io/davidmarklund/counterfish-server` för både vanliga datorer och ARM.
 
-På servern, i en mapp med `docker-compose.yml` från det här repot:
+På servern, i en mapp med `docker-compose.yml` från det här repot och en fil `server.env` med raden `COUNTERFISH_KEY=...`:
 
 ```
 docker compose up -d
@@ -63,4 +67,4 @@ docker run -p 27015:27015 counterfish-server
 
 ### Servern utan Docker
 
-Samma exe som spelet: `counterfish.exe --headless -- --server`, eller med en annan port: `-- --server --port=27016`.
+Samma exe som spelet, med `COUNTERFISH_KEY` satt: `counterfish.exe --headless -- --server`, eller med en annan port: `-- --server --port=27016`.

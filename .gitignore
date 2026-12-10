@@ -7,3 +7,8 @@ release/
 # skärmbilder som togs under utvecklingen
 *_preview.png
 *_preview.png.import
+
+# serverns hemliga nyckel
+server.env
+worker/.wrangler/
+worker/node_modules/

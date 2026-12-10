@@ -10,6 +10,9 @@ extends Node
 
 const DEFAULT_PORT := 27015          # samma port som i CS
 const SEND_RATE := 30.0              # uppdateringar per sekund från klienten
+# Workern som vet var servern finns (worker/src/index.js). Det finns bara en server.
+const LOOKUP_URL := "https://counterfish.marklund-david.workers.dev/server"
+const REPORT_EVERY := 60.0           # sekunder mellan serverns rapporter till workern
 
 signal connected                     # klient: vi är med på servern
 signal connect_failed(reason: String)
@@ -17,6 +20,8 @@ signal disconnected(reason: String)
 signal player_joined(id: int, pname: String, team: int)
 signal player_left(id: int)
 signal player_state(id: int, pos: Vector3, yaw: float, pitch: float, ducked: bool)
+signal server_found(address: String, players: int)
+signal server_missing(reason: String)
 
 var is_server := false
 var my_team := 1
@@ -36,7 +41,68 @@ func host(port: int) -> Error:
 	multiplayer.peer_connected.connect(_on_peer_connected)
 	multiplayer.peer_disconnected.connect(_on_peer_disconnected)
 	print("SERVER: lyssnar på port %d" % port)
+	_port = port
+	_start_reporting()
 	return OK
+
+
+# --- servern talar om var den finns ---
+
+var _port := DEFAULT_PORT
+var _report_key := ""
+var _report_address := ""
+
+
+func _start_reporting() -> void:
+	# Nyckeln kommer från miljövariabeln COUNTERFISH_KEY (server.env bredvid
+	# docker-compose.yml). Utan den syns servern inte för spelarna, men går
+	# fortfarande att nå med --join=adress.
+	_report_key = OS.get_environment("COUNTERFISH_KEY")
+	_report_address = OS.get_environment("COUNTERFISH_ADDRESS")
+	if _report_key == "":
+		print("SERVER: ingen COUNTERFISH_KEY, servern rapporterar inte var den finns")
+		return
+	var timer := Timer.new()
+	timer.wait_time = REPORT_EVERY
+	timer.autostart = true
+	timer.timeout.connect(_report)
+	add_child(timer)
+	_report()
+
+
+func _report() -> void:
+	var req := HTTPRequest.new()
+	add_child(req)
+	req.request_completed.connect(func(result: int, code: int, _h: PackedStringArray, body: PackedByteArray) -> void:
+		if result != HTTPRequest.RESULT_SUCCESS or code != 200:
+			print("SERVER: kunde inte rapportera till workern (%d, %d) %s" % [result, code, body.get_string_from_utf8()])
+		req.queue_free())
+	var body := {"port": _port, "players": players.size()}
+	if _report_address != "":
+		body.address = _report_address
+	req.request(LOOKUP_URL, ["Content-Type: application/json", "X-Server-Key: " + _report_key],
+		HTTPClient.METHOD_POST, JSON.stringify(body))
+
+
+## Klient: fråga workern var servern finns. Svaret kommer som server_found
+## eller server_missing.
+func find_server() -> void:
+	var req := HTTPRequest.new()
+	req.timeout = 8.0
+	add_child(req)
+	req.request_completed.connect(func(result: int, code: int, _h: PackedStringArray, body: PackedByteArray) -> void:
+		req.queue_free()
+		if result != HTTPRequest.RESULT_SUCCESS or code != 200:
+			server_missing.emit("Kunde inte nå servern")
+			return
+		var data = JSON.parse_string(body.get_string_from_utf8())
+		if data is Dictionary and data.get("online", false):
+			server_found.emit(str(data.address), int(data.get("players", 0)))
+		else:
+			server_missing.emit("Servern är inte igång"))
+	if req.request(LOOKUP_URL) != OK:
+		req.queue_free()
+		server_missing.emit("Kunde inte nå servern")
 
 
 ## Gör en adress av det man skrivit: "1.2.3.4", "dator:27015",

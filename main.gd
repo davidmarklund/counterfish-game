@@ -33,6 +33,7 @@ var _grid: Shader = preload("res://grid.gdshader")
 var net                            # nätverket (net.gd), finns både på servern och hos klienterna
 var remotes := {}                  # andra spelare: id -> remote_player.gd
 var _server := false
+var _want_join := false          # SPELA ONLINE väntar på svar från workern
 var _bot := false                  # testverktyg: --bot springer i cirkel
 
 
@@ -83,7 +84,9 @@ func _ready() -> void:
 	profile.changed.connect(_on_profile_changed)
 	profile.closed.connect(_on_profile_closed)
 	menu.profile_pressed.connect(_open_profile)
-	menu.join_pressed.connect(_join)
+	menu.join_pressed.connect(_play_online)
+	net.server_found.connect(_on_server_found)
+	net.server_missing.connect(_on_server_missing)
 	net.connected.connect(_on_net_connected)
 	net.connect_failed.connect(_on_net_failed)
 	net.disconnected.connect(_on_net_lost)
@@ -122,7 +125,6 @@ func _ready() -> void:
 			upd.menu = menu
 			add_child(upd)
 		if auto_join != "":
-			menu.set_address(auto_join)
 			_join(auto_join)
 
 
@@ -169,8 +171,10 @@ func _warm_shaders() -> void:
 			mi.global_transform = Transform3D(Basis(), cam.global_position - cam.global_basis.z * 0.5)
 			await get_tree().process_frame
 		mi.queue_free()
-	# texter: skadesiffran som flyger upp vid träff och lådornas etiketter
-	for popup in [true, false]:
+	# texter: skadesiffran som flyger upp vid träff, lådornas etiketter och
+	# namnen över andra spelare online
+	for kind in ["popup", "låda", "namn"]:
+		var popup: bool = kind == "popup"
 		var l := Label3D.new()
 		l.text = "26u"
 		l.font_size = 48 if popup else 64
@@ -180,6 +184,9 @@ func _warm_shaders() -> void:
 			l.no_depth_test = true
 			l.fixed_size = true
 			l.pixel_size = 0.0008
+		elif kind == "namn":
+			l.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+			l.pixel_size = 0.004
 		else:
 			l.pixel_size = 0.004
 		l.layers = WARM_LAYER
@@ -206,12 +213,15 @@ func _collect_materials(n: Node, out: Dictionary) -> void:
 		_collect_materials(c, out)
 
 
-func _open_menu() -> void:
+func _open_menu(lookup := true) -> void:
 	if net.online():
 		net.leave()
 		_clear_remotes()
 		menu.set_status("")
 	menu.open(0 if on_aim else 1)
+	if lookup:
+		_want_join = false
+		net.find_server()             # visa om servern är igång
 	# startskärmen täcker hela bilden, så 3D-världen behöver inte ritas
 	get_viewport().disable_3d = true
 	player.input_enabled = false
@@ -233,8 +243,7 @@ func _menu_shot() -> void:
 	for a in OS.get_cmdline_user_args():
 		if a.begins_with("--out="):
 			out = a.substr(6)
-	for i in 10:
-		await get_tree().process_frame
+	await get_tree().create_timer(2.5).timeout   # svaret om servern hinner komma
 	await RenderingServer.frame_post_draw
 	get_viewport().get_texture().get_image().save_png(out + "/menu.png")
 	get_tree().quit()
@@ -898,7 +907,6 @@ func _load_settings() -> void:
 		player.sensitivity = clampf(cfg.get_value("mus", "sensitivity", player.sensitivity), 0.25, 10.0)
 		crosshair = clampi(cfg.get_value("sikte", "farg", 0), 0, profile.CROSSHAIRS.size() - 1)
 		player_name = str(cfg.get_value("profil", "namn", player_name))
-		menu.set_address(str(cfg.get_value("online", "adress", "")))
 	_apply_profile()
 
 
@@ -908,7 +916,6 @@ func _save_settings() -> void:
 	cfg.set_value("mus", "sensitivity", player.sensitivity)
 	cfg.set_value("sikte", "farg", crosshair)
 	cfg.set_value("profil", "namn", player_name)
-	cfg.set_value("online", "adress", menu.get_address())
 	cfg.save(SETTINGS)
 
 
@@ -925,6 +932,33 @@ func _start_server(uargs: PackedStringArray) -> void:
 	if net.host(port) != OK:
 		push_error("Kunde inte öppna port %d" % port)
 		get_tree().quit(1)
+
+
+## SPELA ONLINE: fråga workern var servern finns och anslut dit.
+func _play_online() -> void:
+	_want_join = true
+	menu.set_status("Letar efter servern …")
+	menu.set_joining(true)
+	net.find_server()
+
+
+func _on_server_found(address: String, players: int) -> void:
+	if _want_join:
+		_want_join = false
+		_join(address)
+	elif not net.online():
+		var who := "ingen spelar just nu" if players == 0 \
+			else ("1 spelare" if players == 1 else "%d spelare" % players)
+		menu.set_status("Servern är igång · " + who)
+
+
+func _on_server_missing(reason: String) -> void:
+	if _want_join:
+		_want_join = false
+		menu.set_joining(false)
+		menu.set_status(reason, true)
+	elif not net.online():
+		menu.set_status(reason)
 
 
 func _join(address: String) -> void:
@@ -967,7 +1001,7 @@ func _on_net_failed(reason: String) -> void:
 func _on_net_lost(reason: String) -> void:
 	_clear_remotes()
 	pause.hide()
-	_open_menu()
+	_open_menu(false)
 	menu.set_status(reason, true)
 
 

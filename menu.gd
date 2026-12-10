@@ -4,7 +4,7 @@ extends CanvasLayer
 
 signal start_pressed(map_index: int)
 signal profile_pressed
-signal join_pressed(address: String)
+signal join_pressed
 
 const BG := Color("#272727")
 const LIME := Color("#D2E36E")
@@ -18,7 +18,6 @@ var _map_buttons: Array[Button] = []
 var _start: Button
 var _name_label: Label
 var blocked := false            # profilen är öppen: tangenterna går till den
-var _addr: LineEdit
 var _join_btn: Button
 var _status: Label
 
@@ -92,41 +91,20 @@ func _ready() -> void:
 	start_row.add_child(_start)
 	box.add_child(start_row)
 
-	# spela mot andra: serverns adress och ANSLUT
+	# spela mot andra: det finns en server som alla hamnar på
 	var online := VBoxContainer.new()
 	online.add_theme_constant_override("separation", 10)
-	var olabel := Label.new()
-	olabel.text = "ONLINE"
-	olabel.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	olabel.add_theme_font_override("font", spaced)
-	olabel.add_theme_font_size_override("font_size", 13)
-	olabel.add_theme_color_override("font_color", DIM)
-	online.add_child(olabel)
-	var orow := HBoxContainer.new()
-	orow.alignment = BoxContainer.ALIGNMENT_CENTER
-	orow.add_theme_constant_override("separation", 12)
-	_addr = LineEdit.new()
-	_addr.placeholder_text = "serverns adress"
-	_addr.custom_minimum_size = Vector2(236, 36)
-	_addr.alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_addr.add_theme_font_override("font", regular)
-	_addr.add_theme_font_size_override("font_size", 14)
-	_addr.add_theme_color_override("font_color", TEXT)
-	_addr.add_theme_color_override("font_placeholder_color", DIM.darkened(0.3))
-	_addr.add_theme_color_override("caret_color", LIME)
-	_addr.add_theme_stylebox_override("normal", _pill(Color(0, 0, 0, 0), LINE, 2))
-	_addr.add_theme_stylebox_override("focus", _pill(Color(0, 0, 0, 0), LIME, 2))
-	_addr.text_submitted.connect(func(_t: String) -> void: _join())
-	orow.add_child(_addr)
+	var orow := CenterContainer.new()
 	_join_btn = Button.new()
-	_join_btn.text = "Anslut"
-	_join_btn.custom_minimum_size = Vector2(112, 36)
+	_join_btn.text = "SPELA ONLINE"
+	_join_btn.custom_minimum_size = Vector2(236, 40)
 	_join_btn.focus_mode = Control.FOCUS_NONE
-	_join_btn.add_theme_font_override("font", bold)
+	_join_btn.add_theme_font_override("font", spaced)
 	_join_btn.add_theme_font_size_override("font_size", 14)
 	for state in ["font_color", "font_pressed_color"]:
 		_join_btn.add_theme_color_override(state, LIME)
 	_join_btn.add_theme_color_override("font_hover_color", TEXT)
+	_join_btn.add_theme_color_override("font_disabled_color", DIM)
 	_join_btn.add_theme_stylebox_override("normal", _pill(Color(0, 0, 0, 0), LIME, 2))
 	_join_btn.add_theme_stylebox_override("hover", _pill(Color(0, 0, 0, 0), LIME, 2))
 	_join_btn.add_theme_stylebox_override("pressed", _pill(Color(0, 0, 0, 0), LIME, 2))
@@ -168,21 +146,12 @@ func _ready() -> void:
 
 
 func _join() -> void:
-	if _start.disabled or _addr.text.strip_edges() == "":
+	if _start.disabled or _join_btn.disabled:
 		return
-	_addr.release_focus()
-	join_pressed.emit(_addr.text.strip_edges())
+	join_pressed.emit()
 
 
-func set_address(a: String) -> void:
-	_addr.text = a
-
-
-func get_address() -> String:
-	return _addr.text.strip_edges()
-
-
-## Text under adressfältet. Röd vid fel.
+## Text under SPELA ONLINE. Röd vid fel.
 func set_status(text: String, error := false) -> void:
 	_status.text = text
 	_status.add_theme_color_override("font_color", Color("#E36E6E") if error else DIM)
@@ -196,6 +165,7 @@ func set_joining(on: bool) -> void:
 ## Medan webbläsaren förbereder grafiken går det inte att starta.
 func set_loading(on: bool) -> void:
 	_start.disabled = on
+	_join_btn.disabled = on
 	_start.text = "LADDAR …" if on else "START"
 	_start.add_theme_stylebox_override("disabled", _pill(LINE, LINE, 0))
 	_start.add_theme_color_override("font_disabled_color", TEXT)
@@ -235,8 +205,6 @@ func _pill(fill: Color, border: Color, width: int) -> StyleBoxFlat:
 func _input(event: InputEvent) -> void:
 	if not visible or blocked:
 		return
-	if _addr.has_focus():
-		return                     # man skriver en adress
 	if event is InputEventKey and event.pressed and not event.echo:
 		match event.physical_keycode:
 			KEY_LEFT, KEY_A:

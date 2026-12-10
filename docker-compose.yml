@@ -5,6 +5,10 @@
 #   docker compose up -d        starta
 #   docker compose logs -f      se vad som händer
 #   docker compose down         stoppa
+#
+# server.env (bredvid den här filen, finns inte i git) innehåller COUNTERFISH_KEY=...,
+# nyckeln som låter servern tala om för spelet var den finns. Port 27015/TCP
+# måste vara öppen in till datorn.
 
 name: counterfish
 
@@ -14,6 +18,7 @@ services:
     restart: unless-stopped
     ports:
       - "27015:27015/tcp"
+    env_file: server.env
 
   uppdaterare:
     image: docker:cli
@@ -21,6 +26,7 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./docker-compose.yml:/compose/docker-compose.yml:ro
+      - ./server.env:/compose/server.env:ro
     working_dir: /compose
     entrypoint: ["sh", "-c"]
     command:

@@ -1,0 +1,18 @@
+# Workern counterfish: talar om för spelet var spelservern finns (src/index.js).
+# Läggs ut med:  npx wrangler deploy   (i den här mappen)
+name = "counterfish"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+# Nyckeln som servern skickar med läggs in som hemlighet, aldrig här:
+#   npx wrangler secret put SERVER_KEY
+keep_vars = true
+
+[observability]
+enabled = true
+
+# Var servern finns. Skapades med:  npx wrangler kv namespace create SERVER
+[[kv_namespaces]]
+binding = "SERVER"
+id = "173cea6878ac4b8996e6aadfdd62368d"

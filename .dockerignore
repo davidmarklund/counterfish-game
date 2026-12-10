@@ -6,3 +6,5 @@ release
 *_preview.png.import
 Dockerfile
 docker-compose.yml
+server.env
+worker
