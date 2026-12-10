@@ -8,10 +8,10 @@
 #
 # server.env (bredvid den här filen, finns inte i git) innehåller:
 #   COUNTERFISH_KEY=...       nyckeln som låter servern tala om för spelet var den finns
-#   COUNTERFISH_ADDRESS=wss://spel.flashfish.app   adressen spelarna ansluter till
+#   COUNTERFISH_ADDRESS=wss://game.flashfish.app   adressen spelarna ansluter till
 #   TUNNEL_TOKEN=...          Cloudflare-tunnelns token (Zero Trust → Networks → Tunnels → counterfish)
 #
-# Tunneln tar spelarna från wss://spel.flashfish.app till servern, så webbversionen
+# Tunneln tar spelarna från wss://game.flashfish.app till servern, så webbversionen
 # kan vara med och ingen port behöver öppnas i routern.
 
 name: counterfish
