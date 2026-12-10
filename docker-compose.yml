@@ -6,9 +6,13 @@
 #   docker compose logs -f      se vad som händer
 #   docker compose down         stoppa
 #
-# server.env (bredvid den här filen, finns inte i git) innehåller COUNTERFISH_KEY=...,
-# nyckeln som låter servern tala om för spelet var den finns. Port 27015/TCP
-# måste vara öppen in till datorn.
+# server.env (bredvid den här filen, finns inte i git) innehåller:
+#   COUNTERFISH_KEY=...       nyckeln som låter servern tala om för spelet var den finns
+#   COUNTERFISH_ADDRESS=wss://spel.flashfish.app   adressen spelarna ansluter till
+#   TUNNEL_TOKEN=...          Cloudflare-tunnelns token (Zero Trust → Networks → Tunnels → counterfish)
+#
+# Tunneln tar spelarna från wss://spel.flashfish.app till servern, så webbversionen
+# kan vara med och ingen port behöver öppnas i routern.
 
 name: counterfish
 
@@ -17,8 +21,16 @@ services:
     image: ghcr.io/davidmarklund/counterfish-server:latest
     restart: unless-stopped
     ports:
-      - "27015:27015/tcp"
+      - "27015:27015/tcp"         # direkt utan tunnel, om porten är öppen i routern
     env_file: server.env
+
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    env_file: server.env
+    depends_on:
+      - server
 
   uppdaterare:
     image: docker:cli

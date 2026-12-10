@@ -199,6 +199,7 @@ func _on_server_gone() -> void:
 func _welcome(team: int, slot: int, others: Array) -> void:
 	my_team = team
 	my_slot = slot
+	print("NÄT: med på servern, lag %d, %d andra spelare" % [team, others.size()])
 	connected.emit()
 	for p: Array in others:
 		player_joined.emit(p[0], p[1], p[2])
