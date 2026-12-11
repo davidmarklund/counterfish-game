@@ -117,6 +117,11 @@ func _ready() -> void:
 	var quit := _button("HUVUDMENY", spaced, false)
 	quit.pressed.connect(func() -> void: main_menu_pressed.emit())
 	buttons.add_child(quit)
+	# i webbläsaren stänger man fliken i stället
+	if not OS.has_feature("web"):
+		var exit := _button("AVSLUTA", spaced, false)
+		exit.pressed.connect(func() -> void: get_tree().quit())
+		buttons.add_child(exit)
 	box.add_child(buttons)
 	hide()
 

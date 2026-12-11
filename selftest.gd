@@ -412,3 +412,10 @@ func _shots() -> void:
 		get_viewport().get_texture().get_image().save_png("%s/shot%d.png" % [out, i])
 		p.cmd_fire = false
 		i += 1
+	# Esc-menyn
+	main._open_pause()
+	for k in 6:
+		await get_tree().process_frame
+	await RenderingServer.frame_post_draw
+	get_viewport().get_texture().get_image().save_png("%s/pause.png" % out)
+	main.pause.hide()
