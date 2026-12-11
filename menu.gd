@@ -12,11 +12,19 @@ const TEXT := Color("#EFEEEA")
 const DIM := Color("#A7A7A4")
 const LINE := Color("#3C3C3A")
 const DOWNLOAD_URL := "https://pub-8419274469414b4a86e97ea758fc9c9b.r2.dev/counterfish.zip"
+const VERSION_URL := "https://pub-8419274469414b4a86e97ea758fc9c9b.r2.dev/version.json"
 
 var _start: Button
 var _name_label: Label
 var blocked := false            # profilen är öppen: tangenterna går till den
 var _status: Label
+var _regular: Font
+var _bold: Font
+var _spaced: Font
+var _dialog: Control              # nedladdningsrutan (bara på webben)
+var _dl_info: Label
+var _dl_url := DOWNLOAD_URL
+var _http: HTTPRequest
 
 
 func _ready() -> void:
@@ -30,6 +38,9 @@ func _ready() -> void:
 	var spaced := FontVariation.new()      # versaler med luft, som knappen på podfish.app
 	spaced.base_font = bold
 	spaced.spacing_glyph = 2
+	_regular = regular
+	_bold = bold
+	_spaced = spaced
 	var mono := SystemFont.new()
 	mono.font_names = PackedStringArray(["Consolas", "Roboto Mono", "monospace"])
 
@@ -87,9 +98,7 @@ func _ready() -> void:
 	# på webben: en ikon som laddar ner exe-versionen (zip-filen)
 	if OS.has_feature("web"):
 		var dl := DownloadIcon.new()
-		# i samma fönster: en zip laddas ner utan att sidan lämnas, och
-		# webbläsaren stoppar det inte som en popup
-		dl.pressed.connect(func() -> void: JavaScriptBridge.eval("window.location.href = '%s'" % DOWNLOAD_URL))
+		dl.pressed.connect(_open_download)
 		corner.add_child(dl)
 	_name_label = Label.new()
 	_name_label.add_theme_font_override("font", bold)
@@ -131,6 +140,116 @@ func open() -> void:
 	_start.grab_focus()
 
 
+## Rutan som öppnas av nedladdningsikonen: filnamn, storlek och version
+## (från version.json, som ligger bredvid zip-filen) och en LADDA NER-knapp.
+func _open_download() -> void:
+	if _dialog == null:
+		_build_download()
+	_dialog.show()
+	_dl_info.text = "%s\nVersion %s" % [_dl_url.get_file(), _version()]
+	_http.cancel_request()
+	_http.request(VERSION_URL + "?t=%d" % Time.get_unix_time_from_system())
+
+
+static func _version() -> String:
+	return str(ProjectSettings.get_setting("application/config/version", ""))
+
+
+func _on_version(result: int, code: int, _h: PackedStringArray, body: PackedByteArray) -> void:
+	if result != HTTPRequest.RESULT_SUCCESS or code != 200:
+		return
+	var data = JSON.parse_string(body.get_string_from_utf8())
+	if typeof(data) != TYPE_DICTIONARY:
+		return
+	_dl_url = str(data.get("url", DOWNLOAD_URL))
+	var lines := PackedStringArray([_dl_url.get_file()])
+	if data.has("size"):
+		lines.append(("%.1f MB" % (float(data["size"]) / 1000000.0)).replace(".", ","))
+	lines.append("Version %s" % str(data.get("version", _version())))
+	_dl_info.text = "\n".join(lines)
+
+
+func _build_download() -> void:
+	_http = HTTPRequest.new()
+	_http.timeout = 6.0
+	add_child(_http)
+	_http.request_completed.connect(_on_version)
+	# mörk slöja över startskärmen; ett klick utanför rutan stänger den
+	var veil := ColorRect.new()
+	veil.color = Color(0, 0, 0, 0.55)
+	veil.set_anchors_preset(Control.PRESET_FULL_RECT)
+	veil.gui_input.connect(func(e: InputEvent) -> void:
+		if e is InputEventMouseButton and e.pressed:
+			veil.hide())
+	add_child(veil)
+	_dialog = veil
+	var center := CenterContainer.new()
+	center.set_anchors_preset(Control.PRESET_FULL_RECT)
+	center.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	veil.add_child(center)
+	var panel := PanelContainer.new()
+	var ps := StyleBoxFlat.new()
+	ps.bg_color = BG
+	ps.border_color = LINE
+	ps.set_border_width_all(1)
+	ps.set_corner_radius_all(14)
+	ps.set_content_margin_all(28)
+	panel.add_theme_stylebox_override("panel", ps)
+	center.add_child(panel)
+	var box := VBoxContainer.new()
+	box.add_theme_constant_override("separation", 16)
+	panel.add_child(box)
+	var title := Label.new()
+	title.text = "Ladda ner för Windows"
+	title.add_theme_font_override("font", _bold)
+	title.add_theme_font_size_override("font_size", 18)
+	title.add_theme_color_override("font_color", TEXT)
+	box.add_child(title)
+	_dl_info = Label.new()
+	_dl_info.add_theme_font_override("font", _regular)
+	_dl_info.add_theme_font_size_override("font_size", 14)
+	_dl_info.add_theme_color_override("font_color", DIM)
+	_dl_info.add_theme_constant_override("line_spacing", 4)
+	box.add_child(_dl_info)
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 12)
+	box.add_child(row)
+	var dl_btn := _button("LADDA NER", true)
+	# i samma fönster: zip-filen laddas ner utan att sidan lämnas, och
+	# webbläsaren stoppar det inte som en popup
+	dl_btn.pressed.connect(func() -> void:
+		if OS.has_feature("web"):
+			JavaScriptBridge.eval("window.location.href = '%s'" % _dl_url)
+		else:
+			OS.shell_open(_dl_url)
+		veil.hide())
+	row.add_child(dl_btn)
+	var close := _button("STÄNG", false)
+	close.pressed.connect(veil.hide)
+	row.add_child(close)
+
+
+func _button(text: String, primary: bool) -> Button:
+	var b := Button.new()
+	b.text = text
+	b.custom_minimum_size = Vector2(150, 40)
+	b.focus_mode = Control.FOCUS_NONE
+	b.add_theme_font_override("font", _spaced)
+	b.add_theme_font_size_override("font_size", 13)
+	var fg := BG if primary else TEXT
+	for state in ["font_color", "font_hover_color", "font_pressed_color"]:
+		b.add_theme_color_override(state, fg)
+	if primary:
+		b.add_theme_stylebox_override("normal", _pill(LIME, LIME, 0))
+		b.add_theme_stylebox_override("hover", _pill(LIME.lightened(0.12), LIME, 0))
+		b.add_theme_stylebox_override("pressed", _pill(LIME.darkened(0.1), LIME, 0))
+	else:
+		b.add_theme_stylebox_override("normal", _pill(BG, LINE, 1))
+		b.add_theme_stylebox_override("hover", _pill(BG, DIM, 1))
+		b.add_theme_stylebox_override("pressed", _pill(LINE, DIM, 1))
+	return b
+
+
 func _pill(fill: Color, border: Color, width: int) -> StyleBoxFlat:
 	var s := StyleBoxFlat.new()
 	s.bg_color = fill
@@ -145,6 +264,11 @@ func _pill(fill: Color, border: Color, width: int) -> StyleBoxFlat:
 
 func _input(event: InputEvent) -> void:
 	if not visible or blocked:
+		return
+	if _dialog and _dialog.visible:
+		if event is InputEventKey and event.pressed and event.physical_keycode == KEY_ESCAPE:
+			_dialog.hide()
+			get_viewport().set_input_as_handled()
 		return
 	if event is InputEventKey and event.pressed and not event.echo:
 		match event.physical_keycode:
