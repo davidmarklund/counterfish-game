@@ -11,6 +11,7 @@ const LIME := Color("#D2E36E")
 const TEXT := Color("#EFEEEA")
 const DIM := Color("#A7A7A4")
 const LINE := Color("#3C3C3A")
+const DOWNLOAD_URL := "https://pub-8419274469414b4a86e97ea758fc9c9b.r2.dev/counterfish.zip"
 
 var _start: Button
 var _name_label: Label
@@ -83,6 +84,13 @@ func _ready() -> void:
 	corner.offset_bottom = 68
 	corner.add_theme_constant_override("separation", 12)
 	corner.alignment = BoxContainer.ALIGNMENT_END
+	# på webben: en ikon som laddar ner exe-versionen (zip-filen)
+	if OS.has_feature("web"):
+		var dl := DownloadIcon.new()
+		# i samma fönster: en zip laddas ner utan att sidan lämnas, och
+		# webbläsaren stoppar det inte som en popup
+		dl.pressed.connect(func() -> void: JavaScriptBridge.eval("window.location.href = '%s'" % DOWNLOAD_URL))
+		corner.add_child(dl)
 	_name_label = Label.new()
 	_name_label.add_theme_font_override("font", bold)
 	_name_label.add_theme_font_size_override("font_size", 14)
@@ -223,3 +231,24 @@ class ProfileIcon extends Button:
 		draw_arc(m + Vector2(0, -5), 5.5, 0.0, TAU, 32, c, 2.0, true)
 		# axlarna: en båge som klipps av cirkeln nedtill
 		draw_arc(m + Vector2(0, 15), 11.0, PI * 1.12, PI * 1.88, 24, c, 2.0, true)
+
+
+
+class DownloadIcon extends Button:
+	## Rund knapp med en pil ner mot ett streck, lime när man pekar.
+	func _init() -> void:
+		custom_minimum_size = Vector2(44, 44)
+		focus_mode = Control.FOCUS_NONE
+		flat = true
+		tooltip_text = "Ladda ner spelet för Windows (zip)"
+		mouse_entered.connect(queue_redraw)
+		mouse_exited.connect(queue_redraw)
+
+	func _draw() -> void:
+		var c := Color("#D2E36E") if is_hovered() else Color("#A7A7A4")
+		var m := size * 0.5
+		var r := minf(size.x, size.y) * 0.5 - 1.5
+		draw_arc(m, r, 0.0, TAU, 64, c, 2.0, true)
+		draw_line(m + Vector2(0, -10), m + Vector2(0, 5), c, 2.0, true)
+		draw_polyline(PackedVector2Array([m + Vector2(-6, -1), m + Vector2(0, 5), m + Vector2(6, -1)]), c, 2.0, true)
+		draw_line(m + Vector2(-9, 10), m + Vector2(9, 10), c, 2.0, true)
