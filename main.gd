@@ -32,6 +32,7 @@ var _warmup := 2.0
 var _grid: Shader = preload("res://grid.gdshader")
 var net                            # nätverket (net.gd), finns både på servern och hos klienterna
 var remotes := {}                  # andra spelare: id -> remote_player.gd
+var _deaths := {}                  # antal dödsfall per spelare, för döda kroppar
 var _server := false
 var _want_join := false          # SPELA ONLINE väntar på svar från workern
 var _bot := false                  # testverktyg: --bot springer i cirkel
@@ -99,6 +100,8 @@ func _ready() -> void:
 	net.player_joined.connect(_on_remote_joined)
 	net.player_left.connect(_on_remote_left)
 	net.player_state.connect(_on_remote_state)
+	net.score_changed.connect(_on_score_changed)
+	net.team_changed.connect(_on_team_changed)
 	net.hurt.connect(func(attacker: int, dmg: int, group: String) -> void:
 		player.take_damage(dmg, attacker, group == "head"))
 	net.remote_shot.connect(func(id: int, kind: int) -> void:
@@ -138,8 +141,20 @@ func _ready() -> void:
 					if a.begins_with("--out="):
 						out = a.substr(6)
 				get_viewport().get_texture().get_image().save_png(out + "/tab.png"))
+		for a in args:                 # testverktyg: --switch=sekunder byter lag då
+			if a.begins_with("--switch="):
+				get_tree().create_timer(float(a.substr(9))).timeout.connect(net.change_team)
+		for a in args:                 # testverktyg: --snap=sekunder sparar en bild då
+			if a.begins_with("--snap="):
+				for s in a.substr(7).split(","):
+					get_tree().create_timer(float(s)).timeout.connect(func() -> void:
+						var out := OS.get_user_data_dir()
+						for b in args:
+							if b.begins_with("--out="):
+								out = b.substr(6)
+						get_viewport().get_texture().get_image().save_png(out + "/snap_%s.png" % s))
 		if OS.has_feature("web"):
-			var q := str(JavaScriptBridge.eval("new URLSearchParams(location.search).get('join') || ''", true))
+			var q :=str(JavaScriptBridge.eval("new URLSearchParams(location.search).get('join') || ''", true))
 			if q != "" and q != "null":
 				auto_join = q
 		if OS.has_feature("web"):
@@ -219,6 +234,15 @@ func _warm_shaders() -> void:
 			l.global_transform = Transform3D(cam.global_basis, cam.global_position - cam.global_basis.z * 0.5)
 			await get_tree().process_frame
 		l.queue_free()
+	# andra spelares figur: den animerade kroppen har en egen shader
+	var fig = preload("res://soldier.gd").new()
+	fig.hitboxes = false
+	add_child(fig)
+	fig.set_layers(WARM_LAYER)
+	fig.global_transform = Transform3D(Basis(Vector3.UP, PI), cam.global_position - cam.global_basis.z * 3.0 - Vector3(0, 1.0, 0))
+	for i in 3:
+		await get_tree().process_frame
+	fig.queue_free()
 	cam.cull_mask = old_mask
 	sun.layers &= ~WARM_LAYER
 	get_viewport().disable_3d = menu.visible
@@ -282,13 +306,15 @@ func _go_to_map(aim: bool) -> void:
 	ground_guns.clear()
 	for s: Array in map_gun_spots:
 		_spawn_map_gun(s[0], s[1])
-	player.weapon.reset_loadout()
+	player.weapon.reset_loadout(net.my_team if net.online() else 1)
 
 
 func _physics_process(dt: float) -> void:
 	if _server:
 		return
-	if net.online() and not menu.visible:
+	# död: inga lägen skickas, så att figuren hos de andra är borta tills
+	# man börjat om
+	if net.online() and not menu.visible and not player.dead:
 		net.send_state(dt, player.global_position, player.yaw, player.pitch, player.ducked)
 	if _bot:
 		player.cmd_forward = 1.0
@@ -305,14 +331,14 @@ func _physics_process(dt: float) -> void:
 			player.pitch = rad_to_deg(atan2(d.y, Vector2(d.x, d.z).length()))
 			player.bot_fire = fmod(_gun_t, 0.6) < 0.05 and _gun_t > 1.0
 	# Gå över ett vapen som ligger still för att plocka upp det. Som i CS går
-	# det bara när man inte redan har ett sådant (AK eller pistol), och ett
+	# det bara när man inte redan har ett sådant (gevär eller pistol), och ett
 	# kastat vapen måste ha landat.
 	var w = player.weapon
 	if w.drop_left > 0.0:
 		return
 	for g: Dictionary in ground_guns:
 		var n: Node3D = g.node
-		if w.owned[g.kind] or w._time < g.get("ready_at", 0.0) \
+		if w.has_slot_for(g.kind) or w._time < g.get("ready_at", 0.0) \
 				or (n is RigidBody3D and n.linear_velocity.length() > 0.3):
 			continue
 		var d: Vector3 = player.global_position - n.global_position
@@ -336,12 +362,13 @@ func _on_gun_dropped(xform: Transform3D, vel: Vector3, clip: int, reserve: int, 
 	rb.physics_material_override = pm
 	var shape := CollisionShape3D.new()
 	var box := BoxShape3D.new()
-	box.size = Vector3(0.82, 0.07, 0.09) if kind == 1 else Vector3(0.2, 0.04, 0.05)
+	var rifle: bool = player.weapon.is_rifle(kind)
+	box.size = Vector3(0.82, 0.07, 0.09) if rifle else Vector3(0.2, 0.04, 0.05)
 	shape.shape = box
 	shape.position = Vector3(0, 0, 0)
 	shape.rotation.y = deg_to_rad(90)   # geväret ligger längs x; pipan framåt (-z)
 	rb.add_child(shape)
-	var vis := _gun_model() if kind == 1 else _glock_model()
+	var vis := _gun_model() if rifle else _glock_model()
 	vis.rotation.y = deg_to_rad(90)
 	rb.add_child(vis)
 	add_child(rb)
@@ -372,6 +399,10 @@ func _unhandled_input(event: InputEvent) -> void:
 			KEY_T:
 				if not menu.visible and player.input_enabled:
 					spray()
+			KEY_M:                   # byt lag
+				if not menu.visible and net.online() and _time_now() > _team_switch_at:
+					_team_switch_at = _time_now() + 2.0
+					net.change_team()
 			KEY_F3:
 				quality = (quality + 1) % 3
 				_quality_manual = true
@@ -999,7 +1030,21 @@ func _on_net_connected() -> void:
 	menu.hide()
 	get_viewport().disable_3d = false
 	_go_to_map(true)
-	# startplats: lag 1 på ena kortsidan, lag 2 spegelvänt på andra
+	_spawn_online()
+	player.weapon.prewarm()
+	player.input_enabled = true
+
+
+var _team_switch_at := 0.0
+
+
+func _time_now() -> float:
+	return Time.get_ticks_msec() / 1000.0
+
+
+## Startplats och vapen efter laget: lag 1 på ena kortsidan, lag 2
+## spegelvänt på andra.
+func _spawn_online() -> void:
 	var offsets := [0.0, 2.0, -2.0, 4.0, -4.0, 6.0, -6.0, 8.0]
 	var p := AIM_SPAWN + Vector3(offsets[net.my_slot % offsets.size()], 0, 0)
 	var yaw := 0.0
@@ -1010,9 +1055,24 @@ func _on_net_connected() -> void:
 	player.spawn_yaw = yaw
 	player.global_position = p
 	player.yaw = yaw
+	player.pitch = 0.0
 	player.reset_state()
-	player.weapon.prewarm()
-	player.input_enabled = true
+	player.weapon.reset_loadout(net.my_team)
+
+
+## Någon bytte lag. Vi själva börjar om på andra sidan med lagets vapen; en
+## annan spelare får sitt nya lags figur.
+func _on_team_changed(id: int, team: int) -> void:
+	if id == net.my_id():
+		_spawn_online()
+		for r in remotes.values():
+			r.my_team = team
+		return
+	if remotes.has(id):
+		var pname: String = remotes[id].pname
+		remotes[id].queue_free()
+		remotes.erase(id)
+		_on_remote_joined(id, pname, team)
 	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 
 
@@ -1037,9 +1097,19 @@ func _on_remote_joined(id: int, pname: String, team: int) -> void:
 	r.peer_id = id
 	r.net = net
 	r.my_team = net.my_team
-	r.shot_streams = [player.weapon._shot_player.stream, player.weapon._pistol_player.stream]
+	r.shot_streams = player.weapon.shot_streams()
 	add_child(r)
 	remotes[id] = r
+	_deaths[id] = int(net.roster.get(id, {}).get("d", 0))
+
+
+## Någon annans dödsfall ökade: den spelaren dog och lämnar en kropp efter sig.
+func _on_score_changed() -> void:
+	for id in remotes:
+		var d := int(net.roster.get(id, {}).get("d", 0))
+		if d > int(_deaths.get(id, d)):
+			remotes[id].died()
+		_deaths[id] = d
 
 
 func _on_remote_left(id: int) -> void:
@@ -1057,6 +1127,8 @@ func _clear_remotes() -> void:
 	for r in remotes.values():
 		r.queue_free()
 	remotes.clear()
+	_deaths.clear()
+	get_tree().call_group("corpse", "queue_free")
 
 
 # --- profilen (ikonen på startskärmen) ---

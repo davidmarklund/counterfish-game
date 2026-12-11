@@ -29,6 +29,7 @@ signal server_found(address: String, players: int)
 signal server_missing(reason: String)
 signal hurt(attacker: int, dmg: int, group: String)   # någon träffade oss
 signal score_changed
+signal team_changed(id: int, team: int)   # någon (kanske vi själva) bytte lag
 signal remote_shot(id: int, kind: int)
 
 var is_server := false
@@ -197,6 +198,12 @@ func send_shot(kind: int) -> void:
 		_shot.rpc_id(1, kind)
 
 
+## Byt till andra laget (M). Servern bestämmer och meddelar alla.
+func change_team() -> void:
+	if online():
+		_change_team.rpc_id(1)
+
+
 func my_id() -> int:
 	return multiplayer.get_unique_id()
 
@@ -270,6 +277,18 @@ func _score(id: int, k: int, d: int) -> void:
 		score_changed.emit()
 
 
+@rpc("authority", "call_remote", "reliable")
+func _team_changed(id: int, team: int, slot: int) -> void:
+	print("NÄT: %d bytte till lag %d" % [id, team])
+	if roster.has(id):
+		roster[id].team = team
+	if id == my_id():
+		my_team = team
+		my_slot = slot
+	team_changed.emit(id, team)
+	score_changed.emit()
+
+
 @rpc("authority", "call_remote", "unreliable_ordered")
 func _remote_shot(id: int, kind: int) -> void:
 	remote_shot.emit(id, kind)
@@ -306,13 +325,7 @@ func _hello(pname: String) -> void:
 	for p in players.values():
 		counts[p.team] += 1
 	var team := 1 if counts[1] <= counts[2] else 2
-	var used := {}
-	for p in players.values():
-		if p.team == team:
-			used[p.slot] = true
-	var slot := 0
-	while used.has(slot):
-		slot += 1
+	var slot := _free_slot(team)
 	var others := []
 	for oid in players:
 		others.append([oid, players[oid].name, players[oid].team, players[oid].k, players[oid].d])
@@ -322,6 +335,32 @@ func _hello(pname: String) -> void:
 	for oid in players:
 		if oid != id:
 			_joined.rpc_id(oid, id, pname, team)
+
+
+## Första lediga startplatsen i ett lag
+func _free_slot(team: int, skip := 0) -> int:
+	var used := {}
+	for pid in players:
+		if pid != skip and players[pid].team == team:
+			used[players[pid].slot] = true
+	var slot := 0
+	while used.has(slot):
+		slot += 1
+	return slot
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _change_team() -> void:
+	if not is_server:
+		return
+	var id := multiplayer.get_remote_sender_id()
+	if not players.has(id):
+		return
+	var team: int = 2 if players[id].team == 1 else 1
+	players[id].team = team
+	players[id].slot = _free_slot(team, id)
+	print("SERVER: %s bytte till lag %d" % [players[id].name, team])
+	_team_changed.rpc(id, team, players[id].slot)
 
 
 @rpc("any_peer", "call_remote", "unreliable_ordered")

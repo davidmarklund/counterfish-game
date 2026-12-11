@@ -4,11 +4,11 @@ extends Node3D
 ## glider mellan två mottagna lägen, så att den rör sig mjukt även när
 ## paket kommer ojämnt.
 ##
-## Figuren har träffzoner som tavlorna (meta hitgroup och target), så att
-## vapnets kod träffar den på samma sätt. Träffen skickas till servern.
+## Själva figuren (modell, kläder, animationer och träffzoner) finns i
+## soldier.gd. Träffzonerna har meta hitgroup och target som tavlorna, så
+## att vapnets kod träffar den på samma sätt. Träffen skickas till servern.
 
 const INTERP := 0.1
-const TEAM_COLORS := [Color(0.5, 0.5, 0.5), Color(0.55, 0.4, 0.22), Color(0.2, 0.3, 0.5)]
 
 var pname := "Spelare"
 var team := 1
@@ -17,38 +17,25 @@ var net                              # net.gd, för att skicka träffar
 var my_team := 0                     # vårt eget lag: lagkamrater går inte att skada
 var shot_streams: Array = []         # [AK, Glock] från vårt eget vapen
 var _snaps: Array = []               # [tid, pos, yaw, pitch, ducked]
-var _body: Node3D
-var _head: Node3D
-var _gun: Node3D
+var _body                           # soldier.gd
 var _label: Label3D
 var _duck := 0.0
-var _parts: Array = []               # [nod, höjd stående], trycks ihop vid duck
-var _mats: Array = []
 var _sound: AudioStreamPlayer3D
+var _last_pos := Vector3.ZERO
+var _vel := Vector3.ZERO             # utjämnad fart, styr benens animation
+var _hidden_until := 0.0             # efter en död: vänta in nya lägen
 
 
 func _ready() -> void:
-	var col: Color = TEAM_COLORS[team]
-	_body = Node3D.new()
+	_body = preload("res://soldier.gd").new()
+	_body.team = team
+	_body.target = self
 	add_child(_body)
-	_parts.append([_part(_body, Vector3(0.36, 0.82, 0.24), Vector3(0, 0.41, 0), col.darkened(0.3), "legs"), 0.41])
-	_parts.append([_part(_body, Vector3(0.4, 0.3, 0.25), Vector3(0, 0.97, 0), col, "stomach"), 0.97])
-	_parts.append([_part(_body, Vector3(0.46, 0.36, 0.27), Vector3(0, 1.3, 0), col.lightened(0.1), "chest"), 1.3])
-	_head = Node3D.new()
-	_head.position = Vector3(0, 1.55, 0)
-	_body.add_child(_head)
-	_parts.append([_head, 1.55])
-	_part(_head, Vector3(0.22, 0.24, 0.22), Vector3(0, 0.08, 0), Color(0.78, 0.6, 0.47), "head")
-	# vapnet visar åt vilket håll spelaren tittar
-	_gun = Node3D.new()
-	_gun.position = Vector3(0.14, 1.3, -0.1)
-	_body.add_child(_gun)
-	_parts.append([_gun, 1.3])
-	_part(_gun, Vector3(0.06, 0.08, 0.55), Vector3(0, 0, -0.2), Color(0.08, 0.08, 0.09), "")
+	_body.set_hitboxes(false)        # på när första läget kommit
 	_sound = AudioStreamPlayer3D.new()
 	_sound.max_polyphony = 4
 	_sound.unit_size = 8.0
-	_gun.add_child(_sound)
+	_body.gun.add_child(_sound)
 	_label = Label3D.new()
 	_label.text = pname
 	_label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
@@ -56,49 +43,9 @@ func _ready() -> void:
 	_label.outline_size = 10
 	_label.pixel_size = 0.004
 	_label.modulate = Color(1, 1, 1, 0.9)
-	_label.position = Vector3(0, 2.05, 0)
+	_label.position = Vector3(0, 2.1, 0)
 	add_child(_label)
 	visible = false                  # tills första läget kommit
-
-
-## Samma sorts material som tavlorna (emission på, svart), så att webbens
-## förvärmda shader används och ingen ny behöver byggas mitt i spelet.
-static func make_material(c: Color) -> StandardMaterial3D:
-	var m := StandardMaterial3D.new()
-	m.albedo_color = c
-	m.roughness = 0.7
-	m.emission_enabled = true
-	m.emission = Color.BLACK
-	m.emission_energy_multiplier = 1.5
-	return m
-
-
-## En del av figuren. Med group blir den en träffzon som kulor stannar i.
-func _part(parent: Node3D, size: Vector3, pos: Vector3, c: Color, group: String) -> Node3D:
-	var mi := MeshInstance3D.new()
-	var bm := BoxMesh.new()
-	bm.size = size
-	mi.mesh = bm
-	var m := make_material(c)
-	_mats.append(m)
-	mi.material_override = m
-	if group == "":
-		mi.position = pos
-		parent.add_child(mi)
-		return mi
-	var body := AnimatableBody3D.new()
-	body.sync_to_physics = false
-	body.position = pos
-	body.set_meta("hitgroup", group)
-	body.set_meta("target", self)
-	var cs := CollisionShape3D.new()
-	var shape := BoxShape3D.new()
-	shape.size = size
-	cs.shape = shape
-	body.add_child(cs)
-	body.add_child(mi)
-	parent.add_child(body)
-	return body
 
 
 ## Vapnet träffade oss (samma anrop som tavlorna får).
@@ -106,21 +53,47 @@ func take_hit(group: String, dmg: float, at: Vector3) -> void:
 	if team == my_team:
 		return
 	_popup(str(int(dmg)), at, group == "head")
-	for m in _mats:
-		m.emission = Color(1.0, 0.25, 0.15)
+	_body.set_flash(Color(1.0, 0.25, 0.15))
 	get_tree().create_timer(0.07).timeout.connect(func() -> void:
-		for m in _mats:
-			m.emission = Color.BLACK)
+		if is_instance_valid(_body):
+			_body.set_flash(Color.BLACK))
 	if net:
 		net.send_hit(peer_id, int(dmg), group)
 
 
-## Spelaren sköt: ljudet kommer från figuren. kind 0 = AK, 1 = Glock.
+## Åt vilket håll figuren tittar (plant), för knivens stick i ryggen
+func facing() -> Vector3:
+	var f: Vector3 = -_body.global_basis.z
+	return Vector3(f.x, 0, f.z).normalized()
+
+
+## Spelaren sköt: ljudet kommer från figuren. kind enligt weapon.gd:s
+## signal fired (0 = AK, 1 = Glock, 2/3 = M4A1 utan/med ljuddämpare, 4/5 = USP).
 func shoot(kind: int) -> void:
 	if kind < shot_streams.size() and shot_streams[kind]:
 		_sound.stream = shot_streams[kind]
 		_sound.pitch_scale = randf_range(0.94, 1.09)
 		_sound.play()
+	_body.fire()
+
+
+## Spelaren dog: en död kropp blir liggande där figuren stod, och figuren
+## själv göms tills den dykt upp igen vid sin startpunkt.
+func died() -> void:
+	if not visible:
+		return
+	var corpse = preload("res://soldier.gd").new()
+	corpse.team = team
+	corpse.hitboxes = false
+	corpse.add_to_group("corpse")
+	get_parent().add_child(corpse)
+	corpse.global_transform = _body.global_transform
+	corpse.die()
+	get_tree().create_timer(8.0).timeout.connect(corpse.queue_free)
+	visible = false
+	_body.set_hitboxes(false)
+	_snaps.clear()
+	_hidden_until = Time.get_ticks_msec() / 1000.0 + 0.3
 
 
 func _popup(text: String, at: Vector3, head: bool) -> void:
@@ -144,6 +117,8 @@ func _popup(text: String, at: Vector3, head: bool) -> void:
 
 func push_state(pos: Vector3, yaw: float, pitch: float, ducked: bool) -> void:
 	var now := Time.get_ticks_msec() / 1000.0
+	if now < _hidden_until:          # lägen från före döden kan komma sent
+		return
 	_snaps.append([now, pos, yaw, pitch, ducked])
 	while _snaps.size() > 30:
 		_snaps.pop_front()
@@ -163,17 +138,23 @@ func _process(dt: float) -> void:
 	var f := 0.0
 	if b[0] > a[0]:
 		f = clampf((t - a[0]) / (b[0] - a[0]), 0.0, 1.0)
-	global_position = (a[1] as Vector3).lerp(b[1], f)
+	var pos := (a[1] as Vector3).lerp(b[1], f)
+	if not visible:
+		_last_pos = pos
+		_vel = Vector3.ZERO
+	global_position = pos
+	if dt > 0.0:
+		var v := (pos - _last_pos) / dt
+		if v.length() > 20.0:        # teleport (t.ex. ny runda): ingen fart
+			v = Vector3.ZERO
+		_vel = _vel.lerp(v, 1.0 - exp(-12.0 * dt))
+	_last_pos = pos
 	var yaw := lerp_angle(deg_to_rad(a[2]), deg_to_rad(b[2]), f)
 	var pitch := lerpf(a[3], b[3], f)
 	_body.rotation.y = yaw
-	_head.rotation.x = deg_to_rad(pitch) * 0.6
-	_gun.rotation.x = deg_to_rad(pitch)
-	# duckning: kroppen trycks ihop mot golvet
 	_duck = move_toward(_duck, 1.0 if b[4] else 0.0, dt * 6.0)
-	# (inte med scale: träffzonernas former ska inte skalas)
-	var squash := lerpf(1.0, 0.62, _duck)
-	for p: Array in _parts:
-		p[0].position.y = p[1] * squash
-	_label.position.y = lerpf(2.05, 1.4, _duck)
-	visible = true
+	_body.animate(dt, _vel, yaw, pitch, _duck, absf(_vel.y) > 1.2)
+	_label.position.y = lerpf(2.1, 1.5, _duck)
+	if not visible:
+		visible = true
+		_body.set_hitboxes(true)

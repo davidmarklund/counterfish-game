@@ -372,6 +372,59 @@ func _movement_tests() -> void:
 	_check("rekyl upp, duckad 6 skott (grader)", kicks[1], 2.5, 5.5)
 	_check("duckad minus stående (grader)", kicks[1] - kicks[0], -3.0, -0.4)
 
+	# 19. CT:s vapen: M4A1 och USP, ljuddämparen och skadan mot 1.6
+	w.reset_loadout(2)
+	await _ticks(80)             # vapnet tas fram (0,75 s)
+	_check("CT: M4A1 i handen (4)", w.slot, 4.0, 4.0)
+	_check("CT: USP på plats 2 (5)", w.kind_in_slot(2), 5.0, 5.0)
+	_check("CT: ingen AK (0=nej)", 1.0 if w.owned[1] else 0.0, 0.0, 0.0)
+	var pt2 = main.targets[1]
+	var saved2: Vector3 = pt2.patrol
+	pt2.patrol = Vector3.ZERO
+	pt2.position = Vector3(3.5, 0, 1.0)
+	var tg = main.targets[0]
+	# huvudskott 8 m: 32 * 0,97^(315/500) = 31,4 och med dämpare
+	# 33 * 0,95^(315/500) = 31,9; båda avrundas nedåt till 31 -> 124
+	for sil: bool in [false, true]:
+		await _place(Vector3(0, 0.02, 6.5), -90.0)
+		p.pitch = rad_to_deg(atan2(1.62 - p.eye_position().y, 8.0 - 0.1))
+		if sil:
+			p.cmd_fire2 = true
+			await _ticks(2)
+			p.cmd_fire2 = false
+			_check("M4A1: ljuddämpare på (1=ja)", 1.0 if w.silenced[4] else 0.0, 1.0, 1.0)
+			_check("M4A1: skruvas i 2 s", w._sil_left, 1.9, 2.0)
+			await _ticks(210)
+		w.shots_fired = 0
+		w.accuracy = 0.2
+		p.punch = Vector2.ZERO
+		tg.total_damage = 0
+		p.cmd_fire = true
+		await _ticks(1)
+		p.cmd_fire = false
+		await _ticks(5)
+		_check("M4A1%s: huvudskott 8 m" % (" dämpad" if sil else ""), tg.total_damage, 123.0, 125.0)
+	p.cmd_slot = 2
+	await _ticks(2)
+	p.cmd_slot = 0
+	await _ticks(80)
+	_check("USP: magasin", w.clip, 12.0, 12.0)
+	await _place(Vector3(0, 0.02, 6.5), -90.0)
+	await _ticks(250)            # tavlan föll av M4-skottet och reser sig efter 2,3 s
+	p.punch = Vector2.ZERO
+	tg.total_damage = 0
+	p.pitch = rad_to_deg(atan2(1.62 - p.eye_position().y, 8.0 - 0.1))
+	p.cmd_fire = true
+	await _ticks(30)
+	p.cmd_fire = false
+	await _ticks(5)
+	_check("USP: ett skott per tryck", 12 - w.clip, 1.0, 1.0)
+	# 34 * 0,79^(315/500) = 29 -> 116
+	_check("USP: huvudskott 8 m", tg.total_damage, 115.0, 117.0)
+	pt2.patrol = saved2
+	w.reset_loadout(1)
+	await _ticks(80)
+
 
 func _reset_weapon(w) -> void:
 	w.equip(30, 90, false)

@@ -1,22 +1,39 @@
 extends Node3D
-## Vapnen: 1 = AK-47, 2 = Glock-18, 3 = kniv (Q byter till förra). Skotten
-## är strålar (hitscan). Spridning, rekyl, skada och tider är modellerade
-## efter 1.6: sämre träffsäkerhet i rörelse och i luften, en rekyl som
-## växer under en salva och en Glock som måste tryckas av för varje skott.
+## Vapnen: 1 = gevär (AK-47 eller M4A1), 2 = pistol (Glock-18 eller USP),
+## 3 = kniv (Q byter till förra). Terroristerna börjar med AK och Glock,
+## antiterroristerna med M4A1 och USP. Skotten är strålar (hitscan).
+## Spridning, rekyl, skada och tider är modellerade efter 1.6: sämre
+## träffsäkerhet i rörelse och i luften, en rekyl som växer under en salva
+## och pistoler som måste tryckas av för varje skott. M4A1 och USP får
+## ljuddämpare med högerklick (tystare, ingen mynningsflamma, annan skada).
 
 const U := 0.0254
 const AK := 1
 const GLOCK := 2
 const KNIFE := 3
+const M4 := 4
+const USP := 5
+const PRIMARY := [AK, M4]
+const SECONDARY := [GLOCK, USP]
 # Värden per vapen. speed = högsta fart med vapnet i handen (u/s).
 const DEFS := {
 	AK: {"name": "AK-47", "clip": 30, "reserve": 90, "cycle": 0.0955, "reload": 2.45,
 		"damage": 36, "range_mod": 0.98, "pen": 2, "power": 39, "pen_dist": 5000.0,
 		"speed": 221.0, "auto": true, "xhair": [4.0, 4.0]},
-	GLOCK: {"name": "Glock", "clip": 20, "reserve": 120, "cycle": 0.2, "reload": 2.2,
+	GLOCK: {"name": "Glock", "clip": 20, "reserve": 120, "cycle": 0.15, "reload": 2.2,
 		"damage": 25, "range_mod": 0.75, "pen": 1, "power": 21, "pen_dist": 800.0,
 		"speed": 250.0, "auto": false, "xhair": [8.0, 3.0]},
 	KNIFE: {"name": "Kniv", "speed": 250.0, "xhair": [7.0, 3.0]},
+	# wpn_m4a1.cpp och wpn_usp.cpp. _sil = med ljuddämpare; silencer = hur
+	# länge det tar att skruva på eller av den (s).
+	M4: {"name": "M4A1", "clip": 30, "reserve": 90, "cycle": 0.0875, "reload": 3.05,
+		"damage": 32, "damage_sil": 33, "range_mod": 0.97, "range_mod_sil": 0.95,
+		"pen": 2, "power": 35, "pen_dist": 4000.0, "speed": 230.0, "auto": true,
+		"xhair": [4.0, 3.0], "silencer": 2.0},
+	USP: {"name": "USP", "clip": 12, "reserve": 100, "cycle": 0.15, "reload": 2.7,
+		"damage": 34, "damage_sil": 30, "range_mod": 0.79, "range_mod_sil": 0.79,
+		"pen": 1, "power": 15, "pen_dist": 500.0, "speed": 250.0, "auto": false,
+		"xhair": [8.0, 3.0], "silencer": 3.0},
 }
 # AK:ns värden under sina gamla namn (används av självtestet)
 const CLIP_SIZE := 30
@@ -28,15 +45,21 @@ const MATERIALS := {
 	"metal": [0.15, 0.2], "concrete": [0.25, -1.0], "grate": [0.5, 0.4],
 	"vent": [0.5, 0.45], "tile": [0.65, 0.3], "computer": [0.4, 0.45], "wood": [1.0, 0.6],
 }
-# Kniven: vänster = hugg (15 skada, 48 enheter), höger = stick (65, 32 enheter)
+# Kniven: vänster = hugg (15 skada, 48 enheter), höger = stick (65, 32 enheter).
+# Ett stick i ryggen gör tre gånger så mycket (KNIFE_BACKSTAB_MULTIPLIER).
 const KNIFE_SLASH := {"damage": 15, "range": 48.0, "hit": 0.4, "miss": 0.35}
 const KNIFE_STAB := {"damage": 65, "range": 32.0, "hit": 1.1, "miss": 1.0}
+const BACKSTAB := 3.0
 const MAX_HOLES := 120
 const MAX_SHELLS := 40
 
 var player
 var slot := AK
-var owned := {AK: true, GLOCK: true, KNIFE: true}
+var owned := {AK: true, GLOCK: true, KNIFE: true, M4: false, USP: false}
+var silenced := {M4: false, USP: false}
+var _sil_left := 0.0            # ljuddämparen skruvas på eller av
+var _sil_total := 1.0
+var _fire2_held := false
 var _store := {}                # ammo och träffsäkerhet för vapnet som inte är framme
 var _last_slot := KNIFE
 var clip := CLIP_SIZE
@@ -66,6 +89,10 @@ var _flash_light: OmniLight3D
 var _flash_left := 0.0
 var _shot_player: AudioStreamPlayer
 var _pistol_player: AudioStreamPlayer
+var _m4_player: AudioStreamPlayer
+var _m4_sil_player: AudioStreamPlayer
+var _usp_player: AudioStreamPlayer
+var _usp_sil_player: AudioStreamPlayer
 var _click_player: AudioStreamPlayer
 var _swish_player: AudioStreamPlayer
 var _thud_player: AudioStreamPlayer
@@ -79,7 +106,9 @@ var _knife_stab := false
 
 # Släng (G) och plocka upp. Kastas en kort bit framåt.
 signal dropped(xform: Transform3D, vel: Vector3, clip: int, reserve: int, kind: int)
-signal fired(kind: int)              # online: de andra ska höra skottet (0 = AK, 1 = Glock)
+# online: de andra ska höra skottet. 0 = AK, 1 = Glock, 2 = M4A1,
+# 3 = M4A1 med ljuddämpare, 4 = USP, 5 = USP med ljuddämpare (se shot_streams)
+signal fired(kind: int)
 const DEPLOY_TIME := 0.75       # DefaultDeploy: nästa skott tidigast efter 0,75 s
 const DROP_TIME := 0.42
 const DROP_RELEASE := 0.6       # andel av DROP_TIME då vapnet lämnar handen
@@ -94,10 +123,10 @@ var _slot_held := 0
 var _mag: MeshInstance3D
 var _mag_rest := Vector3.ZERO
 
-## AK:n i handen eller i ryggen (den som släpps och plockas upp)
+## Ett gevär i handen eller i ryggen (det som släpps och plockas upp)
 var has_gun: bool:
 	get:
-		return owned[AK]
+		return owned[AK] or owned[M4]
 
 
 var _web := OS.has_feature("web")
@@ -180,6 +209,44 @@ func is_gun() -> bool:
 	return slot != KNIFE
 
 
+func is_rifle(kind: int) -> bool:
+	return kind in PRIMARY
+
+
+## Vapnet på plats 1 (gevär), 2 (pistol) eller 3 (kniv). Har man inget
+## på platsen blir det lagets vanliga vapen (för HUD:en).
+func kind_in_slot(n: int) -> int:
+	if n == 3:
+		return KNIFE
+	var kinds: Array = PRIMARY if n == 1 else SECONDARY
+	for k in kinds:
+		if owned[k]:
+			return k
+	return _default_kinds[n - 1]
+
+
+## Har man redan ett vapen av samma sort (gevär eller pistol)?
+func has_slot_for(kind: int) -> bool:
+	return owned[kind_in_slot(1 if is_rifle(kind) else 2)]
+
+
+static func base_accuracy(kind: int) -> float:
+	if kind == USP:
+		return 0.92
+	if kind == GLOCK:
+		return 0.9
+	return 0.2
+
+
+## Skottljuden i samma ordning som numren i signalen fired
+func shot_streams() -> Array:
+	return [_shot_player.stream, _pistol_player.stream, _m4_player.stream,
+		_m4_sil_player.stream, _usp_player.stream, _usp_sil_player.stream]
+
+
+var _default_kinds := [AK, GLOCK]
+
+
 # Aktuell spridning (ungefär tangens av halva konvinkeln)
 func current_spread() -> float:
 	if slot == GLOCK:
@@ -191,6 +258,24 @@ func current_spread() -> float:
 		if player.ducked:
 			return 0.075 * (1.0 - accuracy)
 		return 0.1 * (1.0 - accuracy)
+	if slot == USP:
+		# USP::PrimaryAttack: luft, rörelse, duck, stående
+		var sil: bool = silenced[USP]
+		if not player.on_ground:
+			return (1.3 if sil else 1.2) * (1.0 - accuracy)
+		if player.speed_units() > 0.0:
+			return (0.25 if sil else 0.225) * (1.0 - accuracy)
+		if player.ducked:
+			return (0.125 if sil else 0.08) * (1.0 - accuracy)
+		return (0.15 if sil else 0.1) * (1.0 - accuracy)
+	if slot == M4:
+		# M4A1::PrimaryAttack: ingen duck-gren, och ljuddämparen ger lite
+		# större spridning stående
+		if not player.on_ground:
+			return 0.035 + 0.4 * accuracy
+		if player.speed_units() > 140.0:
+			return 0.035 + 0.07 * accuracy
+		return (0.025 if silenced[M4] else 0.02) * accuracy
 	if not player.on_ground:
 		return 0.04 + 0.4 * accuracy
 	if player.speed_units() > 140.0:
@@ -200,13 +285,15 @@ func current_spread() -> float:
 
 func _physics_process(dt: float) -> void:
 	_time += dt
+	if player.dead:
+		return
 	deploy_left = maxf(deploy_left - dt, 0.0)
 	_knife_anim = maxf(_knife_anim - dt / 0.35, 0.0)
 
 	# 1/2/3 och Q: byt vapen
 	var want: int = player.cmd_slot
 	if want != 0 and want != _slot_held and drop_left <= 0.0:
-		var target := _last_slot if want == -1 else want
+		var target := _last_slot if want == -1 else kind_in_slot(want)
 		if target != slot and owned.get(target, false):
 			switch_to(target)
 	_slot_held = want
@@ -237,7 +324,22 @@ func _physics_process(dt: float) -> void:
 				_knife_attack(true)
 		return
 
+	# högerklick: ljuddämparen på eller av (M4A1 och USP). Läget byts
+	# direkt som i originalet, men man kan inte skjuta förrän det är klart.
+	var fire2_pressed: bool = player.cmd_fire2 and not _fire2_held
+	_fire2_held = player.cmd_fire2
 	var d := def()
+	if _sil_left > 0.0:
+		_sil_left = maxf(_sil_left - dt, 0.0)
+		ready = false
+	elif fire2_pressed and ready and reload_left <= 0.0 and d.has("silencer"):
+		silenced[slot] = not silenced[slot]
+		_sil_total = d.silencer
+		_sil_left = _sil_total
+		_next_fire = _time + _sil_total
+		_click_player.pitch_scale = 1.3
+		_click_player.play()
+		ready = false
 	var rt: float = d.reload
 	if reload_left > 0.0:
 		# ljuden ligger på samma andel av omladdningen som för AK:n
@@ -271,7 +373,7 @@ func _physics_process(dt: float) -> void:
 	# efter 0,4 s minskar den med ett skott var 0,0225 s. I originalet
 	# nollställs INTE accuracy när räknaren nått noll, så första skottet
 	# efter en lång salva har fortfarande salvans spridning.
-	if not player.cmd_fire and slot == AK:
+	if not player.cmd_fire and is_rifle(slot):
 		if _delay_fire:
 			_delay_fire = false
 			shots_fired = mini(shots_fired, 15)
@@ -295,7 +397,7 @@ func refill() -> void:
 func _start_reload() -> void:
 	reload_left = def().reload
 	shots_fired = 0
-	accuracy = 0.2 if slot == AK else 0.9
+	accuracy = base_accuracy(slot)
 	_delay_fire = false
 
 
@@ -311,10 +413,11 @@ func switch_to(target: int, animate := true) -> void:
 		var s: Dictionary = _store.get(target, {})
 		clip = s.get("clip", DEFS[target].clip)
 		reserve = s.get("reserve", DEFS[target].reserve)
-		accuracy = s.get("accuracy", 0.2 if target == AK else 0.9)
+		accuracy = s.get("accuracy", base_accuracy(target))
 		shots_fired = s.get("shots", 0)
 	reload_left = 0.0
 	drop_left = 0.0
+	_sil_left = 0.0
 	_delay_fire = false
 	_last_fire = 0.0
 	_show_slot(target)
@@ -328,7 +431,7 @@ func switch_to(target: int, animate := true) -> void:
 func give(kind: int, new_clip: int, new_reserve: int, take_out := true, animate := true) -> void:
 	owned[kind] = true
 	_store[kind] = {"clip": new_clip, "reserve": new_reserve,
-		"accuracy": 0.2 if kind == AK else 0.9, "shots": 0}
+		"accuracy": base_accuracy(kind), "shots": 0}
 	if take_out:
 		if slot == kind:
 			slot = KNIFE        # så att switch_to läser in det nya vapnets ammo
@@ -340,12 +443,19 @@ func equip(new_clip: int, new_reserve: int, animate := true) -> void:
 	give(AK, new_clip, new_reserve, true, animate)
 
 
-func reset_loadout() -> void:
-	# Ny start: AK, Glock och kniv, alla fulla.
-	owned = {AK: true, GLOCK: true, KNIFE: true}
-	_store = {GLOCK: {"clip": 20, "reserve": 120, "accuracy": 0.9, "shots": 0}}
-	_last_slot = GLOCK
-	equip(30, 90)
+func reset_loadout(team := 1) -> void:
+	# Ny start med lagets vapen, alla fulla: T får AK, Glock och kniv,
+	# CT M4A1, USP och kniv. Ljuddämparna är av.
+	var rifle := M4 if team == 2 else AK
+	var pistol := USP if team == 2 else GLOCK
+	_default_kinds = [rifle, pistol]
+	owned = {AK: false, GLOCK: false, KNIFE: true, M4: false, USP: false}
+	owned[pistol] = true
+	silenced = {M4: false, USP: false}
+	_store = {pistol: {"clip": DEFS[pistol].clip, "reserve": DEFS[pistol].reserve,
+		"accuracy": base_accuracy(pistol), "shots": 0}}
+	_last_slot = pistol
+	give(rifle, DEFS[rifle].clip, DEFS[rifle].reserve)
 
 
 func _show_slot(kind: int) -> void:
@@ -381,9 +491,9 @@ func _release_gun() -> void:
 	reserve = 0
 	_click_player.pitch_scale = 0.7
 	_click_player.play()
-	var next := GLOCK if owned[GLOCK] else KNIFE
-	if owned[AK]:
-		next = AK
+	var next := kind_in_slot(2) if owned[kind_in_slot(2)] else KNIFE
+	if owned[kind_in_slot(1)]:
+		next = kind_in_slot(1)
 	slot = KNIFE if next != KNIFE else slot   # inget att spara undan
 	switch_to(next)
 	_last_slot = next
@@ -410,7 +520,14 @@ func _knife_attack(stab: bool) -> void:
 	var col = hit["collider"]
 	if col != null and col.has_meta("hitgroup"):
 		var group: String = col.get_meta("hitgroup")
-		col.get_meta("target").take_hit(group, float(k.damage) * HIT_SCALE[group], hit["position"])
+		var target = col.get_meta("target")
+		var dmg := float(k.damage)
+		# stick i ryggen: man tittar åt samma håll som den man sticker
+		if stab and target.has_method("facing"):
+			var mine := Vector3(-b.z.x, 0, -b.z.z).normalized()
+			if mine.dot(target.facing()) > 0.8:
+				dmg *= BACKSTAB
+		target.take_hit(group, dmg * HIT_SCALE[group], hit["position"])
 		_thud_player.play()
 	else:
 		_click_player.pitch_scale = 0.55
@@ -428,6 +545,12 @@ func _fire() -> void:
 			accuracy -= (0.325 - (_time - _last_fire)) * 0.275
 			accuracy = clampf(accuracy, 0.6, 0.9)
 		_last_fire = _time
+	elif slot == USP:
+		# USPFire: samma sak, mellan 0,6 och 0,92 och med 0,3 s
+		if _last_fire != 0.0:
+			accuracy -= (0.3 - (_time - _last_fire)) * 0.275
+			accuracy = clampf(accuracy, 0.6, 0.92)
+		_last_fire = _time
 	var spread := current_spread()
 	clip -= 1
 	_next_fire = _time + d.cycle
@@ -439,6 +562,11 @@ func _fire() -> void:
 		@warning_ignore("integer_division")
 		var steps: int = (shots_fired * shots_fired * shots_fired) / 200
 		accuracy = minf(float(steps) + 0.35, 1.25)
+	elif slot == M4:
+		# M4A1Fire: skott³ / 220 (heltal) + 0,3, högst 1
+		@warning_ignore("integer_division")
+		var steps: int = (shots_fired * shots_fired * shots_fired) / 220
+		accuracy = minf(float(steps) + 0.3, 1.0)
 
 	# Kulan går i siktriktningen PLUS rekylen (v_angle + punchangle).
 	var b: Basis = player.aim_basis()
@@ -450,8 +578,17 @@ func _fire() -> void:
 	# Rekyl (KickBack). Ordningen är originalets: all fart i sidled räknas
 	# som rörelse, även i luften. Duckens mildare rekyl gäller bara när man
 	# står helt still – det är därför man sätter sig och sprejar.
-	if slot == GLOCK:
+	if slot == GLOCK or slot == USP:
 		player.punch.x += 2.0          # punchangle.x -= 2: en fast knyck uppåt
+	elif slot == M4:
+		if player.speed_units() > 0.0:
+			_kick(1.0, 0.45, 0.28, 0.045, 3.75, 3.0, 7)
+		elif not player.on_ground:
+			_kick(1.2, 0.5, 0.23, 0.15, 5.5, 3.5, 6)
+		elif player.ducked:
+			_kick(0.6, 0.3, 0.2, 0.0125, 3.25, 2.0, 7)
+		else:
+			_kick(0.65, 0.35, 0.25, 0.015, 3.5, 2.25, 7)
 	elif player.speed_units() > 0.0:
 		_kick(1.5, 0.45, 0.225, 0.05, 6.5, 2.5, 7)
 	elif not player.on_ground:
@@ -464,16 +601,20 @@ func _fire() -> void:
 	_eject_shell()
 	_vm_anim = _rng.randi_range(0, 2)   # tre olika skjutanimationer
 	_vm_kick = 1.0
-	_flash_left = 0.045
-	_flash.visible = true
-	_flash.rotation.z = _rng.randf() * TAU
-	# I WebGL ritas allt i lampans närhet en extra gång medan den lyser, och
-	# första gången kompileras nya shaders, så där får flamman ingen lampa.
-	_flash_light.visible = not _web
-	var snd := _pistol_player if slot == GLOCK else _shot_player
+	var sil: bool = silenced.get(slot, false)
+	if not sil:                    # ljuddämparen tar bort mynningsflamman
+		_flash_left = 0.045
+		_flash.visible = true
+		_flash.rotation.z = _rng.randf() * TAU
+		# I WebGL ritas allt i lampans närhet en extra gång medan den lyser, och
+		# första gången kompileras nya shaders, så där får flamman ingen lampa.
+		_flash_light.visible = not _web
+	var code: int = {AK: 0, GLOCK: 1, M4: 2, USP: 4}[slot] + (1 if sil else 0)
+	var snd: AudioStreamPlayer = [_shot_player, _pistol_player, _m4_player,
+		_m4_sil_player, _usp_player, _usp_sil_player][code]
 	snd.pitch_scale = float(94 + _rng.randi_range(0, 15)) / 100.0   # som PLAY_EVENT_SOUND
 	snd.play()
-	fired.emit(1 if slot == GLOCK else 0)
+	fired.emit(code)
 
 
 func _fire_bullet(src: Vector3, dir: Vector3) -> void:
@@ -483,7 +624,9 @@ func _fire_bullet(src: Vector3, dir: Vector3) -> void:
 	var d := def()
 	var penetration: int = d.pen
 	var power: int = d.power
-	var damage: int = d.damage
+	var sil: bool = silenced.get(slot, false)
+	var damage: int = d.damage_sil if sil else d.damage
+	var range_mod: float = d.range_mod_sil if sil else d.range_mod
 	var dmg_mod := 0.5
 	while penetration > 0:
 		var q := PhysicsRayQueryParameters3D.create(src, src + dir * distance * U)
@@ -501,7 +644,7 @@ func _fire_bullet(src: Vector3, dir: Vector3) -> void:
 				dmg_mod = MATERIALS[surface][1]
 		penetration -= 1
 		var cur_dist: float = src.distance_to(hit["position"]) / U
-		damage = int(damage * pow(d.range_mod, cur_dist / 500.0))
+		damage = int(damage * pow(range_mod, cur_dist / 500.0))
 		if cur_dist > d.pen_dist:
 			penetration = 0
 		var dist_mod := 0.5
@@ -635,6 +778,17 @@ func _process(dt: float) -> void:
 			var j := sin(t * PI)
 			off += Vector3(-0.09 * t + 0.03, 0.02 * j, -0.05 * j)
 			rot += Vector3(-8.0 * j, 70.0 * t - 25.0, -40.0 * j)
+	if _sil_left > 0.0:
+		# ljuddämparen skruvas: vapnet vrids in mot mitten och tillbaka
+		var j := sin((1.0 - _sil_left / _sil_total) * PI)
+		off += Vector3(-0.035, -0.025, 0.02) * j
+		rot += Vector3(12.0, 28.0, 14.0) * j
+	if _vm.has_meta("silencer"):
+		# halvvägs genom animationen sitter den på (eller är av)
+		var on: bool = silenced.get(slot, false)
+		if _sil_left > _sil_total * 0.5:
+			on = not on
+		_vm.get_meta("silencer").visible = on
 	if deploy_left > 0.0:
 		# dras upp underifrån med pipan nedåt
 		var k := deploy_left / DEPLOY_TIME
@@ -784,6 +938,8 @@ func _build_viewmodels() -> void:
 	_vms[AK] = _vm
 	_build_glock(metal)
 	_build_knife(metal)
+	_build_m4(metal)
+	_build_usp(metal)
 
 
 func _new_vm(rest: Vector3) -> void:
@@ -812,6 +968,71 @@ func _build_glock(metal: StandardMaterial3D) -> void:
 	_vm.set_meta("mag", mag)
 	_vm.set_meta("muzzle", Vector3(0, 0.02, -0.2))
 	_vms[GLOCK] = _vm
+
+
+## En cylinder längs pipan (z), t.ex. pipa och ljuddämpare
+func _cyl(radius: float, length: float, pos: Vector3, mat: Material) -> MeshInstance3D:
+	var m := MeshInstance3D.new()
+	var c := CylinderMesh.new()
+	c.top_radius = radius
+	c.bottom_radius = radius
+	c.height = length
+	c.radial_segments = 12
+	m.mesh = c
+	m.material_override = mat
+	m.rotation.x = deg_to_rad(90)
+	m.position = pos
+	m.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_vm.add_child(m)
+	return m
+
+
+func _build_m4(metal: StandardMaterial3D) -> void:
+	# M4A1: svart låda med bärhandtag, rundat handskydd, rakt magasin,
+	# kolv i plast och en lång ljuddämpare som kan skruvas på pipan.
+	_new_vm(Vector3(0.085, -0.088, -0.2))
+	var poly := StandardMaterial3D.new()
+	poly.albedo_color = Color(0.1, 0.1, 0.1)
+	poly.roughness = 0.7
+	_box(Vector3(0.045, 0.07, 0.26), Vector3(0, 0, 0), metal)                # låda
+	_box(Vector3(0.02, 0.03, 0.15), Vector3(0, 0.055, -0.02), metal)         # bärhandtag
+	_box(Vector3(0.008, 0.02, 0.15), Vector3(0, 0.038, -0.02), metal)
+	_cyl(0.03, 0.2, Vector3(0, -0.004, -0.23), poly)                          # handskydd
+	_box(Vector3(0.012, 0.065, 0.014), Vector3(0, 0.04, -0.35), metal)       # korn
+	_cyl(0.01, 0.2, Vector3(0, 0.0, -0.43), metal)                            # pipa
+	_cyl(0.014, 0.05, Vector3(0, 0.0, -0.55), metal)                          # flamdämpare
+	var mag := _box(Vector3(0.032, 0.17, 0.06), Vector3(0, -0.115, -0.07), metal, 8.0)
+	mag.set_meta("rest", mag.position)
+	_box(Vector3(0.034, 0.1, 0.045), Vector3(0, -0.08, 0.09), poly, -18.0)   # pistolgrepp
+	_box(Vector3(0.04, 0.075, 0.22), Vector3(0, -0.02, 0.25), poly)          # kolv
+	var sil := _cyl(0.024, 0.27, Vector3(0, 0.0, -0.7), metal)
+	sil.visible = false
+	_vm.set_meta("silencer", sil)
+	_vm.set_meta("mag", mag)
+	_vm.set_meta("muzzle", Vector3(0, 0.0, -0.62))
+	_vms[M4] = _vm
+
+
+func _build_usp(metal: StandardMaterial3D) -> void:
+	# USP: längre och kantigare än Glocken, ljuddämpare på pipan.
+	_new_vm(Vector3(0.07, -0.072, -0.19))
+	var poly := StandardMaterial3D.new()
+	poly.albedo_color = Color(0.13, 0.13, 0.13)
+	poly.roughness = 0.7
+	_box(Vector3(0.034, 0.038, 0.2), Vector3(0, 0.021, -0.065), metal)      # slide
+	_box(Vector3(0.03, 0.026, 0.18), Vector3(0, -0.008, -0.055), poly)      # ram
+	_box(Vector3(0.032, 0.12, 0.048), Vector3(0, -0.072, 0.02), poly, -12.0) # grepp
+	_box(Vector3(0.006, 0.022, 0.036), Vector3(0, -0.032, -0.038), poly)    # varbygel
+	_box(Vector3(0.008, 0.01, 0.008), Vector3(0, 0.045, -0.158), metal)     # korn
+	_box(Vector3(0.026, 0.01, 0.008), Vector3(0, 0.045, 0.028), metal)      # sikte
+	var mag := _box(Vector3(0.025, 0.1, 0.034), Vector3(0, -0.087, 0.024), metal, -12.0)
+	mag.set_meta("rest", mag.position)
+	var sil := _cyl(0.017, 0.17, Vector3(0, 0.021, -0.25), metal)
+	sil.visible = false
+	_vm.set_meta("silencer", sil)
+	_vm.set_meta("mag", mag)
+	_vm.set_meta("muzzle", Vector3(0, 0.02, -0.2))
+	_vms[USP] = _vm
 
 
 func _build_knife(metal: StandardMaterial3D) -> void:
@@ -852,6 +1073,15 @@ func _make_wave(length: float, kind: int) -> AudioStreamWAV:
 		elif kind == 2: # kniv genom luften: brus som sveper upp och ner
 			lp = lerp(lp, noise, 0.12 + 0.3 * sin(PI * t / length))
 			s = lp * sin(PI * t / length) * 1.4
+		elif kind == 5: # M4A1: skarpare och ljusare än AK:n, kortare eko
+			lp = lerp(lp, noise, 0.3)
+			s = noise * exp(-t * 70.0) * 0.6 + lp * exp(-t * 17.0) * 0.95 + sin(TAU * 115.0 * t) * exp(-t * 26.0) * 0.55
+		elif kind == 6 or kind == 8: # ljuddämpat: ett dovt "pfft" och mekanikens klick
+			lp = lerp(lp, noise, 0.12 if kind == 6 else 0.16)
+			s = lp * exp(-t * 38.0) * 1.3 + noise * exp(-t * 260.0) * 0.35 				+ sin(TAU * (60.0 if kind == 6 else 80.0) * t) * exp(-t * 40.0) * 0.3
+		elif kind == 7: # USP: tyngre och dovare än Glocken
+			lp = lerp(lp, noise, 0.28)
+			s = noise * exp(-t * 60.0) * 0.55 + lp * exp(-t * 15.0) * 1.0 + sin(TAU * 95.0 * t) * exp(-t * 24.0) * 0.6
 		elif kind == 4: # kniv i en tavla: dov duns
 			lp = lerp(lp, noise, 0.1)
 			s = lp * exp(-t * 25.0) * 1.6 + sin(TAU * 110.0 * t) * exp(-t * 30.0) * 0.6
@@ -882,6 +1112,10 @@ func _build_audio() -> void:
 	_pistol_player.max_polyphony = 4
 	_pistol_player.volume_db = -8.0
 	add_child(_pistol_player)
+	_m4_player = _shot_audio(_make_wave(0.35, 5), -6.0, 6)
+	_m4_sil_player = _shot_audio(_make_wave(0.18, 6), -10.0, 6)
+	_usp_player = _shot_audio(_make_wave(0.32, 7), -7.0, 4)
+	_usp_sil_player = _shot_audio(_make_wave(0.16, 8), -11.0, 4)
 	_swish_player = AudioStreamPlayer.new()
 	_swish_player.stream = _make_wave(0.25, 2)
 	_swish_player.volume_db = -12.0
@@ -890,3 +1124,12 @@ func _build_audio() -> void:
 	_thud_player.stream = _make_wave(0.15, 4)
 	_thud_player.volume_db = -6.0
 	add_child(_thud_player)
+
+
+func _shot_audio(w: AudioStreamWAV, db: float, poly: int) -> AudioStreamPlayer:
+	var p := AudioStreamPlayer.new()
+	p.stream = w
+	p.volume_db = db
+	p.max_polyphony = poly
+	add_child(p)
+	return p

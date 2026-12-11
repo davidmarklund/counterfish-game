@@ -50,6 +50,15 @@ var punch := Vector2.ZERO           # rekyl i grader (x = uppåt, y = åt vänst
 var fatigue := 0.0                  # fuser2 i ms
 var health := 100
 var deaths := 0
+# Död som i 1.6 (CBasePlayer::Killed och PlayerDeathThink): ögat sjunker till
+# 8 enheter under kroppens mitt, vyn lutar 80 grader (V_CalcRefdef) och man
+# ligger kvar i 3 s innan man börjar om.
+const DEAD_TIME := 3.0
+const DEAD_VIEW := -8.0 * U
+const DEAD_ROLL := 80.0
+var dead := false
+var _dead_left := 0.0
+var _dead_t := 0.0                   # 0 -> 1 medan vyn faller
 var spawn_pos := SPAWN               # main ändrar den när man byter bana
 var spawn_yaw := -60.0
 var last_damage := 0.0
@@ -128,6 +137,10 @@ func _ready() -> void:
 
 
 func reset_state() -> void:
+	dead = false
+	_dead_left = 0.0
+	if weapon:
+		weapon.visible = true
 	velocity = Vector3.ZERO
 	ducked = false
 	in_duck = false
@@ -220,6 +233,11 @@ func _physics_process(dt: float) -> void:
 	_prev_center = _cur_center
 	_prev_view = _cur_view
 	_read_input()
+	if dead:
+		_dead_left -= dt
+		if _dead_left <= 0.0:
+			_respawn()
+		return
 	var msec := dt * 1000.0
 	fatigue = maxf(fatigue - msec, 0.0)
 	duck_time = maxf(duck_time - msec, 0.0)
@@ -519,17 +537,24 @@ func _check_falling() -> void:
 
 ## attacker är spelarens id online (0 för fall), head om det var ett huvudskott.
 func take_damage(amount: float, attacker := 0, head := false) -> void:
+	if dead:
+		return
 	last_damage = amount
 	health -= int(amount)
 	if attacker != 0:
 		punch.x -= minf(amount * 0.05, 3.0)   # knycken när man blir träffad
 	if health <= 0:
+		health = 0
+		deaths += 1
+		dead = true
+		_dead_left = DEAD_TIME
+		_dead_t = 0.0
+		velocity = Vector3.ZERO
+		weapon.visible = false
 		died.emit(attacker, head)
-		_respawn()
 
 
 func _respawn() -> void:
-	deaths += 1
 	global_position = spawn_pos
 	yaw = spawn_yaw
 	pitch = 0.0
@@ -670,6 +695,13 @@ func _process(dt: float) -> void:
 		c.y = _old_z
 	else:
 		_old_z = c.y
+	if dead:
+		# vyn faller snabbt ner mot golvet och lutar åt sidan
+		_dead_t = minf(_dead_t + dt / 0.3, 1.0)
+		var e := _dead_t * _dead_t
+		camera.global_position = c + Vector3(0, lerpf(_cur_view, DEAD_VIEW, e), 0)
+		camera.rotation = Vector3(deg_to_rad(pitch), deg_to_rad(yaw), deg_to_rad(DEAD_ROLL * e))
+		return
 	_calc_bob(dt)
 	camera.global_position = c + Vector3(0, lerpf(_prev_view, _cur_view, f) + bob * U, 0)
 	camera.rotation = Vector3(deg_to_rad(pitch + punch.x), deg_to_rad(yaw + punch.y), 0)

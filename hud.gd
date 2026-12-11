@@ -167,13 +167,14 @@ func _knife_pill(vs: Vector2, s: float, py: float, ph: float) -> void:
 
 
 func _weapon_slots(vs: Vector2, s: float, py: float) -> void:
-	# 1 AK · 2 GLOCK · 3 KNIV ovanför ammunitionen; det som är framme är lime
+	# 1 AK-47/M4A1 · 2 GLOCK/USP · 3 KNIV ovanför ammunitionen; det som är framme är lime
 	var w = player.weapon
 	var x := vs.x - 26.0 * s - 12.0 * s
 	var y := py - 14.0 * s
 	var fs := 11.0 * s
-	for k: int in [3, 2, 1]:
-		var label := "%d  %s" % [k, String(w.DEFS[k].name).to_upper()]
+	for n: int in [3, 2, 1]:
+		var k: int = w.kind_in_slot(n)
+		var label := "%d  %s" % [n, String(w.DEFS[k].name).to_upper()]
 		var col := SB_LIME if w.slot == k else (Color(SB_DIM, 0.9) if w.owned[k] else Color(SB_DIM, 0.3))
 		_sb_text(_f_spaced, label, Vector2(x, y), fs, col, 2)
 		x -= _f_spaced.get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, int(fs)).x + 22.0 * s

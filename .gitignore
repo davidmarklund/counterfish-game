@@ -12,3 +12,6 @@ release/
 server.env
 worker/.wrangler/
 worker/node_modules/
+
+# nedladdade originalpaket (Quaternius), används av tools/build_soldier.js
+_src/
