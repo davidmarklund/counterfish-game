@@ -9,21 +9,31 @@ extends Node3D
 ## att vapnets kod träffar den på samma sätt. Träffen skickas till servern.
 
 const INTERP := 0.1
+const WEAPON := preload("res://weapon.gd")
 
 var pname := "Spelare"
 var team := 1
 var peer_id := 0
 var net                              # net.gd, för att skicka träffar
 var my_team := 0                     # vårt eget lag: lagkamrater går inte att skada
-var shot_streams: Array = []         # [AK, Glock] från vårt eget vapen
+var shot_streams: Array = []         # ljuden från vårt eget vapen (weapon.shot_streams)
 var _snaps: Array = []               # [tid, pos, yaw, pitch, ducked]
 var _body                           # soldier.gd
 var _label: Label3D
 var _duck := 0.0
 var _sound: AudioStreamPlayer3D
+var _knife_sound: AudioStreamPlayer3D
 var _last_pos := Vector3.ZERO
 var _vel := Vector3.ZERO             # utjämnad fart, styr benens animation
 var _hidden_until := 0.0             # efter en död: vänta in nya lägen
+
+# Fotsteg: räknas fram här ur farten, med samma regler som för oss själva
+# (footsteps.gd). Den som smyger eller duckar hörs inte.
+const FOOTSTEPS := preload("res://footsteps.gd")
+var _step_sound: AudioStreamPlayer3D
+var _step_ms := 0.0
+var _rising := false                 # på väg upp i ett hopp
+var _fall := 0.0                     # snabbaste fallet sedan vi lämnade marken (m/s)
 
 
 func _ready() -> void:
@@ -35,7 +45,19 @@ func _ready() -> void:
 	_sound = AudioStreamPlayer3D.new()
 	_sound.max_polyphony = 4
 	_sound.unit_size = 8.0
+	_sound.bus = WEAPON.shot_bus()    # samma basiga, dova skott
 	_body.gun.add_child(_sound)
+	_knife_sound = AudioStreamPlayer3D.new()     # knivens svisch: svag, och inte genom skottens buss
+	_knife_sound.unit_size = 3.0
+	_knife_sound.max_distance = 25.0
+	_knife_sound.volume_db = -6.0
+	_body.gun.add_child(_knife_sound)
+	_step_sound = AudioStreamPlayer3D.new()
+	_step_sound.max_polyphony = 3
+	_step_sound.unit_size = 6.0
+	_step_sound.max_distance = 45.0
+	_step_sound.position = Vector3(0, 0.05, 0)
+	add_child(_step_sound)
 	_label = Label3D.new()
 	_label.text = pname
 	_label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
@@ -67,11 +89,21 @@ func facing() -> Vector3:
 	return Vector3(f.x, 0, f.z).normalized()
 
 
-## Spelaren sköt: ljudet kommer från figuren. kind enligt weapon.gd:s
-## signal fired (0 = AK, 1 = Glock, 2/3 = M4A1 utan/med ljuddämpare, 4/5 = USP).
+## Spelaren sköt, eller högg med kniven: ljudet kommer från figuren. kind
+## enligt weapon.gd:s signal fired (0 = AK, 1 = Glock, 2/3 = M4A1 utan/med
+## ljuddämpare, 4/5 = USP, 6/7 = knivens stick/hugg).
 func shoot(kind: int) -> void:
-	if kind < shot_streams.size() and shot_streams[kind]:
-		_sound.stream = shot_streams[kind]
+	var stream: AudioStream = shot_streams[kind] if kind >= 0 and kind < shot_streams.size() else null
+	if kind == WEAPON.FIRED_STAB or kind == WEAPON.FIRED_CHOP:
+		var heavy := kind == WEAPON.FIRED_CHOP
+		if stream:
+			_knife_sound.stream = stream
+			_knife_sound.pitch_scale = 0.85 if heavy else 1.0
+			_knife_sound.play()
+		_body.attack(heavy, (WEAPON.KNIFE_CHOP if heavy else WEAPON.KNIFE_JAB).time)
+		return
+	if stream:
+		_sound.stream = stream
 		_sound.pitch_scale = randf_range(0.94, 1.09)
 		_sound.play()
 	_body.fire()
@@ -90,6 +122,10 @@ func died() -> void:
 	get_parent().add_child(corpse)
 	corpse.global_transform = _body.global_transform
 	corpse.die()
+	# geväret eller pistolen föll till marken (main._drop_on_death), så
+	# handen är tom; kniven blir kvar
+	if _body.gun_kind != WEAPON.KNIFE:
+		corpse.gun.visible = false
 	get_tree().create_timer(8.0).timeout.connect(corpse.queue_free)
 	visible = false
 	_body.set_hitboxes(false)
@@ -160,3 +196,36 @@ func _process(dt: float) -> void:
 	if not visible:
 		visible = true
 		_body.set_hitboxes(true)
+	else:
+		_update_steps(dt, b[4])
+
+
+func _update_steps(dt: float, ducked: bool) -> void:
+	_step_ms = maxf(_step_ms - dt * 1000.0, 0.0)
+	var grounded := absf(_vel.y) < 0.6
+	if _vel.y > 2.5 and not _rising:           # hopp
+		_rising = true
+		_play_step(1.0)
+	elif _vel.y < 0.5:
+		_rising = false
+	if not grounded:
+		_fall = minf(_fall, _vel.y)
+		return
+	if _fall < -350.0 * FOOTSTEPS.U:           # hård landning
+		_play_step(0.85)
+	_fall = 0.0
+	if _step_ms > 0.0:
+		return
+	var r: Array = FOOTSTEPS.step_rule(Vector2(_vel.x, _vel.z).length() / FOOTSTEPS.U, false)
+	if r[1] <= 0.0:
+		return
+	_step_ms = r[0] + (100.0 if ducked else 0.0)
+	_play_step(r[1])
+
+
+func _play_step(vol: float) -> void:
+	var surface: String = FOOTSTEPS.surface_at(get_world_3d().direct_space_state, global_position)
+	_step_sound.stream = FOOTSTEPS.stream(surface)
+	_step_sound.volume_db = FOOTSTEPS.volume_db(vol) + 4.0   # 3D-ljud tappar lite på vägen
+	_step_sound.pitch_scale = randf_range(0.95, 1.05)
+	_step_sound.play()

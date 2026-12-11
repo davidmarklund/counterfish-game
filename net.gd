@@ -32,6 +32,8 @@ signal hurt(attacker: int, dmg: int, group: String, hp: int)   # någon träffad
 signal score_changed
 signal team_changed(id: int, team: int)   # någon (kanske vi själva) bytte lag
 signal remote_shot(id: int, kind: int)
+signal chat(id: int, pname: String, team: int, text: String)   # någon skrev i chatten
+signal notice(text: String)          # händelse att visa i chatten, som att någon gick med
 
 var is_server := false
 var my_team := 1
@@ -221,6 +223,18 @@ func send_spawned() -> void:
 		_spawned.rpc_id(1)
 
 
+## Ett chattmeddelande till alla. Servern skickar det vidare.
+func send_chat(text: String) -> void:
+	if online():
+		_say.rpc_id(1, text)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _chat(id: int, text: String) -> void:
+	var r: Dictionary = roster.get(id, {})
+	chat.emit(id, str(r.get("name", "?")), int(r.get("team", 0)), text)
+
+
 func send_shot(kind: int) -> void:
 	if online():
 		_shot.rpc_id(1, kind)
@@ -280,11 +294,14 @@ func _welcome(team: int, slot: int, others: Array) -> void:
 func _joined(id: int, pname: String, team: int) -> void:
 	roster[id] = {"name": pname, "team": team, "k": 0, "d": 0}
 	player_joined.emit(id, pname, team)
+	notice.emit("%s gick med" % pname)
 	score_changed.emit()
 
 
 @rpc("authority", "call_remote", "reliable")
 func _left(id: int) -> void:
+	if roster.has(id):
+		notice.emit("%s lämnade" % roster[id].name)
 	roster.erase(id)
 	player_left.emit(id)
 	score_changed.emit()
@@ -364,6 +381,27 @@ func _hello(pname: String) -> void:
 	for oid in players:
 		if oid != id:
 			_joined.rpc_id(oid, id, pname, team)
+
+
+var _said_at := {}    # id -> när spelaren senast skrev, mot spam
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _say(text: String) -> void:
+	if not is_server:
+		return
+	var id := multiplayer.get_remote_sender_id()
+	if not players.has(id):
+		return
+	var now := Time.get_ticks_msec() / 1000.0
+	if now - float(_said_at.get(id, -10.0)) < 0.5:
+		return
+	_said_at[id] = now
+	text = text.replace("\n", " ").replace("\r", " ").strip_edges().left(100)
+	if text == "":
+		return
+	print("SERVER: %s: %s" % [players[id].name, text])
+	_chat.rpc(id, text)
 
 
 ## Första lediga startplatsen i ett lag

@@ -45,10 +45,11 @@ const MATERIALS := {
 	"metal": [0.15, 0.2], "concrete": [0.25, -1.0], "grate": [0.5, 0.4],
 	"vent": [0.5, 0.45], "tile": [0.65, 0.3], "computer": [0.4, 0.45], "wood": [1.0, 0.6],
 }
-# Kniven: vänster = hugg (15 skada, 48 enheter), höger = stick (65, 32 enheter).
-# Ett stick i ryggen gör tre gånger så mycket (KNIFE_BACKSTAB_MULTIPLIER).
-const KNIFE_SLASH := {"damage": 15, "range": 48.0, "hit": 0.4, "miss": 0.35}
-const KNIFE_STAB := {"damage": 65, "range": 32.0, "hit": 1.1, "miss": 1.0}
+# Kniven: vänster = ett snabbt stick (15 skada, når 48 enheter), höger = ett
+# tungt hugg (65 skada, 32 enheter). Ett hugg i ryggen gör tre gånger så
+# mycket (KNIFE_BACKSTAB_MULTIPLIER). "time" är animationens längd.
+const KNIFE_JAB := {"damage": 15, "range": 48.0, "hit": 0.4, "miss": 0.35, "time": 0.35}
+const KNIFE_CHOP := {"damage": 65, "range": 32.0, "hit": 1.1, "miss": 1.0, "time": 0.6}
 const BACKSTAB := 3.0
 const MAX_HOLES := 120
 const MAX_SHELLS := 40
@@ -96,19 +97,26 @@ var _usp_sil_player: AudioStreamPlayer
 var _click_player: AudioStreamPlayer
 var _swish_player: AudioStreamPlayer
 var _thud_player: AudioStreamPlayer
+var _reload_player: AudioStreamPlayer
+var _fx := {}                      # "ak_reload" -> ljud (sounds/<namn>_<händelse>.wav)
+const FX := ["reload", "deploy", "silencer_on", "silencer_off"]
 var _holes_mmi: MultiMeshInstance3D
 var _hole_next := 0
 var _hole_mat: StandardMaterial3D
 var _hole_mesh: QuadMesh
 var _vm_anim := 0
-var _knife_anim := 0.0          # 1 -> 0 under ett hugg eller stick
-var _knife_stab := false
+var _knife_anim := 0.0          # 1 -> 0 under ett stick eller hugg
+var _knife_heavy := false       # hugget (högerklick)
+var _knife_time := 0.35         # den pågående attackens längd
 
 # Släng (G) och plocka upp. Kastas en kort bit framåt.
 signal dropped(xform: Transform3D, vel: Vector3, clip: int, reserve: int, kind: int)
 # online: de andra ska höra skottet. 0 = AK, 1 = Glock, 2 = M4A1,
-# 3 = M4A1 med ljuddämpare, 4 = USP, 5 = USP med ljuddämpare (se shot_streams)
+# 3 = M4A1 med ljuddämpare, 4 = USP, 5 = USP med ljuddämpare (se shot_streams).
+# Knivens attacker skickas också, så att de andra ser dem: 6 = stick, 7 = hugg.
 signal fired(kind: int)
+const FIRED_STAB := 6
+const FIRED_CHOP := 7
 const DEPLOY_TIME := 0.75       # DefaultDeploy: nästa skott tidigast efter 0,75 s
 const DROP_TIME := 0.42
 const DROP_RELEASE := 0.6       # andel av DROP_TIME då vapnet lämnar handen
@@ -238,10 +246,12 @@ static func base_accuracy(kind: int) -> float:
 	return 0.2
 
 
-## Skottljuden i samma ordning som numren i signalen fired
+## Ljuden i samma ordning som numren i signalen fired: skotten, och sist
+## knivens svisch för stick och hugg
 func shot_streams() -> Array:
 	return [_shot_player.stream, _pistol_player.stream, _m4_player.stream,
-		_m4_sil_player.stream, _usp_player.stream, _usp_sil_player.stream]
+		_m4_sil_player.stream, _usp_player.stream, _usp_sil_player.stream,
+		_swish_player.stream, _swish_player.stream]
 
 
 var _default_kinds := [AK, GLOCK]
@@ -288,7 +298,7 @@ func _physics_process(dt: float) -> void:
 	if player.dead:
 		return
 	deploy_left = maxf(deploy_left - dt, 0.0)
-	_knife_anim = maxf(_knife_anim - dt / 0.35, 0.0)
+	_knife_anim = maxf(_knife_anim - dt / _knife_time, 0.0)
 
 	# 1/2/3 och Q: byt vapen
 	var want: int = player.cmd_slot
@@ -312,6 +322,7 @@ func _physics_process(dt: float) -> void:
 	elif drop_pressed and is_gun():
 		drop_left = DROP_TIME
 		reload_left = 0.0      # en pågående omladdning avbryts
+		_reload_player.stop()
 		_mag.position = _mag_rest
 		_mag.visible = true
 
@@ -337,8 +348,9 @@ func _physics_process(dt: float) -> void:
 		_sil_total = d.silencer
 		_sil_left = _sil_total
 		_next_fire = _time + _sil_total
-		_click_player.pitch_scale = 1.3
-		_click_player.play()
+		if not _play_fx("silencer_on" if silenced[slot] else "silencer_off"):
+			_click_player.pitch_scale = 1.3
+			_click_player.play()
 		ready = false
 	var rt: float = d.reload
 	if reload_left > 0.0:
@@ -396,6 +408,7 @@ func refill() -> void:
 
 func _start_reload() -> void:
 	reload_left = def().reload
+	_play_fx("reload")
 	shots_fired = 0
 	accuracy = base_accuracy(slot)
 	_delay_fire = false
@@ -416,11 +429,14 @@ func switch_to(target: int, animate := true) -> void:
 		accuracy = s.get("accuracy", base_accuracy(target))
 		shots_fired = s.get("shots", 0)
 	reload_left = 0.0
+	_reload_player.stop()
 	drop_left = 0.0
 	_sil_left = 0.0
 	_delay_fire = false
 	_last_fire = 0.0
 	_show_slot(target)
+	if animate:
+		_play_fx("deploy")
 	deploy_left = DEPLOY_TIME if animate else 0.0
 	_next_fire = _time + deploy_left
 	player.max_speed = DEFS[target].speed * U
@@ -523,10 +539,12 @@ func _release_gun() -> void:
 
 # --- kniven ---
 
-func _knife_attack(stab: bool) -> void:
-	var k: Dictionary = KNIFE_STAB if stab else KNIFE_SLASH
+func _knife_attack(heavy: bool) -> void:
+	var k: Dictionary = KNIFE_CHOP if heavy else KNIFE_JAB
 	_knife_anim = 1.0
-	_knife_stab = stab
+	_knife_heavy = heavy
+	_knife_time = k.time
+	fired.emit(FIRED_CHOP if heavy else FIRED_STAB)
 	var b: Basis = player.aim_basis()
 	var src: Vector3 = player.eye_position()
 	var q := PhysicsRayQueryParameters3D.create(src, src - b.z * k.range * U)
@@ -535,7 +553,7 @@ func _knife_attack(stab: bool) -> void:
 	var hit := get_world_3d().direct_space_state.intersect_ray(q)
 	if hit.is_empty():
 		_next_fire = _time + k.miss
-		_swish_player.pitch_scale = 0.85 if stab else 1.0
+		_swish_player.pitch_scale = 0.85 if heavy else 1.0
 		_swish_player.play()
 		return
 	_next_fire = _time + k.hit
@@ -544,8 +562,8 @@ func _knife_attack(stab: bool) -> void:
 		var group: String = col.get_meta("hitgroup")
 		var target = col.get_meta("target")
 		var dmg := float(k.damage)
-		# stick i ryggen: man tittar åt samma håll som den man sticker
-		if stab and target.has_method("facing"):
+		# hugg i ryggen: man tittar åt samma håll som den man hugger
+		if heavy and target.has_method("facing"):
 			var mine := Vector3(-b.z.x, 0, -b.z.z).normalized()
 			if mine.dot(target.facing()) > 0.8:
 				dmg *= BACKSTAB
@@ -768,11 +786,12 @@ func _add_hole(pos: Vector3, normal: Vector3) -> void:
 
 func _process(dt: float) -> void:
 	_vm_kick = max(_vm_kick - dt * 9.0, 0.0)
-	# Gungning som i V_CalcRefdef: vapnet följer vyns gungning och får
-	# dessutom bob*0,4 framåt, bob uppåt och lite vridning. Förflyttningen
-	# skalas som vapenmodellen (0,38).
+	# Gungning som i V_CalcRefdef: vapnet följer vyns gungning (det sitter på
+	# kameran) och får dessutom bob*0,4 framåt och lite vridning. Uppåt rör
+	# det sig alltså inte i bild, precis som i originalet, där vyn och vapnet
+	# lyfts lika mycket. Förflyttningen skalas som vapenmodellen (0,38).
 	var bob: float = player.bob
-	var bob_pos := Vector3(0, bob, -bob * 0.4) * U * _vm.scale.x
+	var bob_pos := Vector3(0, 0, -bob * 0.4) * U * _vm.scale.x
 	var bob_rot := Vector3(-bob * 0.3, -bob * 0.5, -bob)
 	# tre skjutanimationer: samma rekyl bakåt, olika vridning åt sidan
 	var anim_roll: float = [0.0, 1.5, -1.5][_vm_anim] * _vm_kick
@@ -788,22 +807,6 @@ func _process(dt: float) -> void:
 	elif _mag:
 		_mag.position = _mag_rest
 		_mag.visible = true
-	if slot == KNIFE and _knife_anim > 0.0:
-		var t := 1.0 - _knife_anim
-		# Kniven hålls upprätt, så bladet fälls framåt i båda attackerna.
-		if _knife_stab:
-			# stick: lite tillbaka och upp, sedan bladet framåt och en stöt
-			# in mot mitten, och tillbaka
-			var pull := sin(clampf(t / 0.3, 0.0, 1.0) * PI)
-			var th := sin(clampf((t - 0.12) / 0.88, 0.0, 1.0) * PI)
-			off += Vector3(0.0, 0.015, 0.035) * pull + Vector3(-0.015, -0.01, -0.07) * th
-			rot += Vector3(12.0 * pull - 78.0 * th, 4.0 * th, 0.0)
-		else:
-			# hugg: bladet fälls framåt och sveper från höger till vänster
-			var j := sin(t * PI)
-			var s := smoothstep(0.0, 1.0, t)
-			off += Vector3(0.03 - 0.09 * s, 0.02 * j, -0.035 * j)
-			rot += Vector3(-50.0 * j, 35.0 * s - 10.0, -25.0 + 85.0 * s)
 	if _sil_left > 0.0:
 		# ljuddämparen skruvas: vapnet vrids in mot mitten och tillbaka
 		var j := sin((1.0 - _sil_left / _sil_total) * PI)
@@ -834,12 +837,100 @@ func _process(dt: float) -> void:
 		deg_to_rad(rot.y + bob_rot.y),
 		deg_to_rad(rot.z + bob_rot.z))
 	if _vm.has_meta("arms"):
-		_vm.get_meta("arms").update()
+		var arms = _vm.get_meta("arms")
+		if slot == KNIFE:
+			# Knivens arm rörs led för led i attackerna och kniven följer
+			# handen. Övriga rörelser (gungning, uppdragning) flyttar arm och
+			# kniv tillsammans, som en stel kropp.
+			var rest := Transform3D(Basis.from_scale(_vm.scale), _vm_rest)
+			var follow := _vm.transform * rest.affine_inverse()
+			var swing := [Transform3D.IDENTITY, Transform3D.IDENTITY]
+			if _knife_anim > 0.0:
+				swing = _knife_arm(_knife_pose(1.0 - _knife_anim, _knife_heavy))
+			_vm.transform = follow * (swing[0] as Transform3D) * rest
+			arms.move_anchor("r", follow * (swing[1] as Transform3D))
+		arms.update()
 	if _flash_left > 0.0:
 		_flash_left -= dt
 		if _flash_left <= 0.0:
 			_flash.visible = false
 			_flash_light.visible = false
+
+
+## Knivens attacker. Armen rörs led för led, som en riktig arm, och kniven
+## följer handen. Varje nyckelläge är
+##   [tid 0-1, axelns flytt x, y, z (m i kamerans koordinater),
+##    axeln: armen uppåt, armen åt vänster,
+##    armbågen: böjning, underarmen vriden inåt,
+##    handleden: mot lillfingret (bladet framåt), framåtböjd,
+##    övergång hit: 0 mjuk, 1 snabb först, 2 snabb sist]
+## med vinklarna i grader, räknade från viloläget. Armbågen är nästan rak i
+## viloläget och kan sträckas högst 23 grader till (böjning -23).
+const KNIFE_REST := [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0]
+const KNIFE_MOVES := {
+	# stick: armen skjuts fram mot siktet med handflatan nedåt och bladet
+	# före, hålls kvar ett ögonblick och dras tillbaka
+	false: [
+		KNIFE_REST,
+		[0.30, -0.04, -0.04, -0.08, 30.0, 12.0, -20.0, 60.0, 14.0, 8.0, 1],
+		[0.42, -0.038, -0.04, -0.076, 29.0, 12.0, -19.0, 58.0, 13.0, 8.0, 0],
+		[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0],
+	],
+	# hugg: kniven dras upp åt höger och svingas snett ner åt vänster med
+	# bladet före, och förs tillbaka nedtill
+	true: [
+		KNIFE_REST,
+		[0.12, 0.0, 0.0, 0.0, 17.0, -18.0, 10.0, -30.0, -10.0, 0.0, 1],
+		[0.28, -0.055, -0.005, -0.06, 8.0, 12.0, -10.0, 70.0, 10.0, 0.0, 2],
+		[0.40, -0.09, -0.02, -0.055, 3.0, 29.0, -10.0, 85.0, 10.0, 0.0, 1],
+		[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0],
+	],
+}
+
+
+## Armens läge vid tiden t (0-1) i en attack: de nio talen ur KNIFE_MOVES.
+func _knife_pose(t: float, heavy: bool) -> Array:
+	var keys: Array = KNIFE_MOVES[heavy]
+	for i in range(1, keys.size()):
+		var k1: Array = keys[i]
+		if t <= float(k1[0]) or i == keys.size() - 1:
+			var k0: Array = keys[i - 1]
+			var x := clampf((t - float(k0[0])) / (float(k1[0]) - float(k0[0])), 0.0, 1.0)
+			match int(k1[10]):
+				1: x = 1.0 - (1.0 - x) * (1.0 - x)
+				2: x = x * x
+				_: x = _ease(x)
+			var out := []
+			for j in range(1, 10):
+				out.append(lerpf(float(k0[j]), float(k1[j]), x))
+			return out
+	return KNIFE_REST.slice(1, 10)
+
+
+## Från armens läge till [knivens förflyttning, armfästenas förflyttning], båda
+## i kamerans koordinater och räknade från viloläget.
+func _knife_arm(p: Array) -> Array:
+	var an: Array = _vms[KNIFE].get_meta("arms").anchor("r")
+	var shoulder: Vector3 = an[0]
+	var elbow: Vector3 = an[1]
+	var wrist: Vector3 = an[2]
+	var g: Dictionary = GRIPS[KNIFE]["r"]
+	var fingers := (g.fingers as Vector3).normalized()
+	var palm := (g.palm as Vector3)
+	palm = (palm - fingers * palm.dot(fingers)).normalized()
+	var thumb := fingers.cross(palm)
+	var forearm := (wrist - elbow).normalized()
+	var hinge := (wrist - elbow).cross(shoulder - elbow).normalized()
+	var q_wrist := Basis(palm, deg_to_rad(p[7])) * Basis(thumb, deg_to_rad(p[8]))
+	var q_elbow := Basis(hinge, deg_to_rad(p[5])) * Basis(forearm, -deg_to_rad(p[6]))
+	var q_shoulder := Basis(Vector3.UP, deg_to_rad(p[4])) * Basis(Vector3.RIGHT, deg_to_rad(p[3]))
+	var anchors := Transform3D(Basis.IDENTITY, Vector3(p[0], p[1], p[2])) * _about(shoulder, q_shoulder)
+	return [anchors * _about(elbow, q_elbow) * _about(wrist, q_wrist), anchors]
+
+
+## Vridningen b runt punkten point
+static func _about(point: Vector3, b: Basis) -> Transform3D:
+	return Transform3D(b, point - b * point)
 
 
 static func _ease(x: float) -> float:
@@ -901,7 +992,7 @@ func _build_viewmodels() -> void:
 	metal.metallic = 0.85
 	metal.roughness = 0.42
 
-	_vm_model(AK, 0.38, -0.6, 0.06)
+	_vm_model(AK)
 	_mag = _vm.get_meta("mag")
 
 	_flash = MeshInstance3D.new()
@@ -940,7 +1031,7 @@ func _build_viewmodels() -> void:
 	_vm.set_meta("rest", _vm_rest)
 	_vm.set_meta("muzzle", _flash.position)
 	_vms[AK] = _vm
-	_hands(Vector3(0, -0.08, 0.095), Vector3(0, -0.006, -0.235), -18.0)
+	_grip_hands(AK)
 	_build_glock(metal)
 	_build_knife(metal)
 	_build_m4(metal)
@@ -959,24 +1050,21 @@ func _new_vm(rest: Vector3) -> void:
 func _build_glock(metal: StandardMaterial3D) -> void:
 	# Glock: mörk slide, ram och grepp i plast, magasin i greppet.
 	_new_vm(Vector3(0.07, -0.072, -0.19))
-	_vm_model(GLOCK, 0.045, -0.155, 0.047)
+	_vm_model(GLOCK)
 	_vm.set_meta("muzzle", Vector3(0, 0.02, -0.2))
 	_vms[GLOCK] = _vm
-	_pistol_hands(Vector3(0, -0.04, 0.005), -14.0)
+	_grip_hands(GLOCK)
 
 
 # --- vapenmodellerna i förstapersonsvyn ---
 const WM := preload("res://weapon_models.gd")
 
 
-## Modellen med pipan framåt (-z) mellan z_back och z_front och överkanten
-## på top (vapnets koordinater, samma yta som de gamla blockvapnen).
-func _vm_model(kind: int, z_back: float, z_front: float, top: float) -> void:
-	var g := WM.fitted(WM.FILES[kind], z_back - z_front)
-	g.rotation.y = PI / 2
-	var size: Vector3 = g.get_meta("size")
-	g.position = Vector3(0, top - size.y * 0.5, (z_back + z_front) * 0.5)
-	_vm.add_child(g)
+## Modellen med pipan framåt (-z), ställd i vapnets koordinater efter
+## weapon_grips.gd (samma yta som de gamla blockvapnen).
+func _vm_model(kind: int) -> void:
+	var place: Array = WG.PLACE[kind]
+	_vm.add_child(WG.model(kind, place[0] - place[1]))
 	# Omladdningen flyttar ett magasin. Modellen är i ett stycke, så här
 	# är magasinet tomt och syns inte.
 	var mag := MeshInstance3D.new()
@@ -1013,47 +1101,22 @@ func _new_arms() -> Node3D:
 	return arms
 
 
-## Höger hand runt greppet (handflatan mot greppets högra sida)
-func _right_hand(grip: Vector3, _tilt: float) -> Node3D:
+## Greppen per vapen finns i weapon_grips.gd (delas med figurerna som andra
+## spelare ser).
+const WG := preload("res://weapon_grips.gd")
+const GRIPS := WG.GRIPS
+
+
+## Händerna på det vapen som byggs just nu. Vapen utan vänstergrepp (pistoler
+## och kniv) hålls med bara höger hand.
+func _grip_hands(kind: int) -> void:
 	var arms := _new_arms()
-	arms.grip("r", grip, Vector3(-0.25, 0.0, -1.0), Vector3(-1.0, 0.0, -0.25), Vector3(0.6, -1.0, 0.3))
-	return arms
-
-
-## Gevärsgreppen: [förskjutning, fingrar, handflata, armbåge, böjning]
-const RIFLE_R := [Vector3(0.015, 0.01, 0.0), Vector3(-0.1, -0.45, -1.0), Vector3(-1.0, 0.0, 0.0), Vector3(0.6, -1.0, 0.3), 1.2]
-const RIFLE_L := [Vector3(0, -0.018, -0.03), Vector3(0.6, 0.1, -0.8), Vector3(0, 1, 0), Vector3(-0.5, -1.0, 0.2), 1.0]
-
-
-## Gevär: höger hand på greppet, vänster under handskyddet
-func _hands(grip: Vector3, fore: Vector3, _tilt: float) -> void:
-	var arms := _new_arms()
-	arms.grip("r", grip + RIFLE_R[0], RIFLE_R[1], RIFLE_R[2], RIFLE_R[3], RIFLE_R[4])
-	arms.grip("l", fore + RIFLE_L[0], RIFLE_L[1], RIFLE_L[2], RIFLE_L[3], RIFLE_L[4])
-
-
-## Pistol: grip = greppets mitt. Höger handflata mot greppets högra sida med
-## fingrarna runt framsidan, vänster hand runt de högra fingrarna.
-func _pistol_hands(grip: Vector3, _tilt: float) -> void:
-	var arms := _new_arms()
-	arms.grip("r", grip + Vector3(0.02, 0.0, 0.01), Vector3(-0.1, -0.3, -1.0), Vector3(-1.0, 0.0, 0.0), Vector3(0.6, -1.0, 0.3), 1.3)
-	arms.grip("l", grip + Vector3(-0.024, -0.01, 0.015), Vector3(0.25, -0.3, -1.0), Vector3(1.0, 0.0, 0.1), Vector3(-0.6, -1.0, 0.3), 1.45)
-
-
-## Kniven hålls upprätt i näven: handtaget lodrätt i handen, bladet uppåt
-## och lite framåt. grip = handtagets mitt.
-const KNIFE_TILT := 70.0
-func _knife_hand(grip: Vector3) -> void:
-	# modellen ligger längs -z med bladet framåt: tippa upp den runt handtaget
-	var g: Node3D = _vm.get_child(0)
-	var size: Vector3 = g.get_meta("size")
-	g.basis = Basis(Vector3.RIGHT, deg_to_rad(KNIFE_TILT)) * Basis(Vector3.UP, PI / 2)
-	# handtaget är bakersta tredjedelen: dess mitt ligger 1/3 bakom modellens mitt
-	g.position = grip + g.basis * Vector3(size.x / 3.0, 0, 0)
-	var arms := _new_arms()
-	var up := Basis(Vector3.RIGHT, deg_to_rad(KNIFE_TILT - 90.0))
-	arms.grip("r", grip + Vector3(0.018, 0.0, 0.012), up * Vector3(-0.15, 0.0, -1.0), Vector3(-1.0, 0.0, 0.0), Vector3(0.6, -1.0, 0.3), 1.45, Vector2(-0.5, 0.6))
-	arms.hide_arm("l")
+	for side in ["r", "l"]:
+		if not GRIPS[kind].has(side):
+			arms.hide_arm(side)
+			continue
+		var g: Dictionary = GRIPS[kind][side]
+		arms.grip(side, g.at, g.fingers, g.palm, g.elbow, g.pose)
 
 
 ## En cylinder längs pipan (z), t.ex. pipa och ljuddämpare
@@ -1077,29 +1140,29 @@ func _build_m4(metal: StandardMaterial3D) -> void:
 	# M4A1: svart låda med bärhandtag, rundat handskydd, rakt magasin,
 	# kolv i plast och en lång ljuddämpare som kan skruvas på pipan.
 	_new_vm(Vector3(0.085, -0.088, -0.2))
-	_vm_model(M4, 0.36, -0.575, 0.075)
+	_vm_model(M4)
 	_vm_silencer(M4, Vector3(0, 0.0, -0.7), 0.27)
 	_vm.set_meta("muzzle", Vector3(0, 0.0, -0.62))
 	_vms[M4] = _vm
-	_hands(Vector3(0, -0.08, 0.09), Vector3(0, -0.004, -0.23), -18.0)
+	_grip_hands(M4)
 
 
 func _build_usp(metal: StandardMaterial3D) -> void:
 	# USP: längre och kantigare än Glocken, ljuddämpare på pipan.
 	_new_vm(Vector3(0.07, -0.072, -0.19))
-	_vm_model(USP, 0.045, -0.165, 0.05)
+	_vm_model(USP)
 	_vm_silencer(USP, Vector3(0, 0.021, -0.25), 0.17)
 	_vm.set_meta("muzzle", Vector3(0, 0.02, -0.2))
 	_vms[USP] = _vm
-	_pistol_hands(Vector3(0, -0.04, 0.005), -12.0)
+	_grip_hands(USP)
 
 
 func _build_knife(metal: StandardMaterial3D) -> void:
 	# Kniv: svart handtag, liten parerstång och ett ljust blad framåt.
 	_new_vm(Vector3(0.1, -0.1, -0.2))
-	_vm_model(KNIFE, 0.11, -0.225, 0.01)
+	_vm_model(KNIFE)
 	_vms[KNIFE] = _vm
-	_knife_hand(Vector3(0, -0.035, 0.02))
+	_grip_hands(KNIFE)
 
 
 func _make_wave(length: float, kind: int) -> AudioStreamWAV:
@@ -1149,23 +1212,37 @@ func _make_wave(length: float, kind: int) -> AudioStreamWAV:
 
 func _build_audio() -> void:
 	_shot_player = AudioStreamPlayer.new()
-	_shot_player.stream = _make_wave(0.4, 0)
+	_shot_player.stream = _sound("ak", _make_wave(0.4, 0))
 	_shot_player.max_polyphony = 6
 	_shot_player.volume_db = -6.0
+	_shot_player.bus = shot_bus()
 	add_child(_shot_player)
 	_click_player = AudioStreamPlayer.new()
 	_click_player.stream = _make_wave(0.08, 1)
 	_click_player.volume_db = -8.0
 	add_child(_click_player)
 	_pistol_player = AudioStreamPlayer.new()
-	_pistol_player.stream = _make_wave(0.3, 3)
+	_pistol_player.stream = _sound("glock", _make_wave(0.3, 3))
 	_pistol_player.max_polyphony = 4
 	_pistol_player.volume_db = -8.0
+	_pistol_player.bus = shot_bus()
 	add_child(_pistol_player)
-	_m4_player = _shot_audio(_make_wave(0.35, 5), -6.0, 6)
-	_m4_sil_player = _shot_audio(_make_wave(0.18, 6), -10.0, 6)
-	_usp_player = _shot_audio(_make_wave(0.32, 7), -7.0, 4)
-	_usp_sil_player = _shot_audio(_make_wave(0.16, 8), -11.0, 4)
+	_m4_player = _shot_audio(_sound("m4", _make_wave(0.35, 5)), -6.0, 6)
+	_m4_sil_player = _shot_audio(_sound("m4_sil", _make_wave(0.18, 6)), -7.0, 6)
+	_usp_player = _shot_audio(_sound("usp", _make_wave(0.32, 7)), -7.0, 4)
+	_usp_sil_player = _shot_audio(_sound("usp_sil", _make_wave(0.16, 8)), -7.0, 4)
+	_reload_player = AudioStreamPlayer.new()
+	_reload_player.volume_db = -6.0
+	add_child(_reload_player)
+	for e in FX:                 # generic_<händelse>: för vapen utan eget ljud
+		var g = _sound("generic_" + e, null)
+		if g:
+			_fx["generic_" + e] = g
+	for k in SOUND_NAMES:
+		for e in FX:
+			var r = _sound(SOUND_NAMES[k] + "_" + e, null)
+			if r:
+				_fx[SOUND_NAMES[k] + "_" + e] = r
 	_swish_player = AudioStreamPlayer.new()
 	_swish_player.stream = _make_wave(0.25, 2)
 	_swish_player.volume_db = -12.0
@@ -1176,10 +1253,58 @@ func _build_audio() -> void:
 	add_child(_thud_player)
 
 
-func _shot_audio(w: AudioStreamWAV, db: float, poly: int) -> AudioStreamPlayer:
+const SOUND_NAMES := {AK: "ak", GLOCK: "glock", M4: "m4", USP: "usp"}
+
+
+## Ljudfilen sounds/<namn>.wav om den finns, annars ljudet som räknas fram här.
+func _sound(name: String, fallback: AudioStream) -> AudioStream:
+	var path := "res://sounds/%s.wav" % name
+	return load(path) if ResourceLoader.exists(path) else fallback
+
+
+## Ett ljud för det aktuella vapnet (omladdning, ta fram, ljuddämpare),
+## om det finns en fil för det. Svarar om något spelades.
+func _play_fx(event: String) -> bool:
+	var st = _fx.get(SOUND_NAMES.get(slot, "") + "_" + event, _fx.get("generic_" + event))
+	if st == null:
+		return false
+	_reload_player.stream = st
+	_reload_player.play()
+	return true
+
+
+func _shot_audio(w: AudioStream, db: float, poly: int) -> AudioStreamPlayer:
 	var p := AudioStreamPlayer.new()
 	p.stream = w
 	p.volume_db = db
 	p.max_polyphony = poly
+	p.bus = shot_bus()
 	add_child(p)
 	return p
+
+
+## Alla skott (våra och andras) går genom bussen "Skott": mer bas och dovare,
+## dvs. diskanten sänks och ett lågpassfilter tar de vassaste frekvenserna.
+## Ljudfilerna i sounds/ är orörda, så det är här man justerar.
+static func shot_bus() -> StringName:
+	var name := &"Skott"
+	if AudioServer.get_bus_index(name) >= 0:
+		return name
+	AudioServer.add_bus()
+	var i := AudioServer.bus_count - 1
+	AudioServer.set_bus_name(i, name)
+	AudioServer.set_bus_send(i, &"Master")
+	AudioServer.set_bus_volume_db(i, -1.5)     # basen gör det starkare, kompensera lite
+	var eq := AudioEffectEQ6.new()
+	eq.set_band_gain_db(0, 5.0)     # 32 Hz: tryck
+	eq.set_band_gain_db(1, 6.0)     # 100 Hz: smällens kropp
+	eq.set_band_gain_db(2, 2.0)     # 320 Hz
+	eq.set_band_gain_db(3, 0.0)     # 1 kHz
+	eq.set_band_gain_db(4, -4.0)    # 3,2 kHz: mindre vasst
+	eq.set_band_gain_db(5, -8.0)    # 10 kHz: mindre fräs
+	AudioServer.add_bus_effect(i, eq)
+	var lp := AudioEffectLowPassFilter.new()
+	lp.cutoff_hz = 5500.0
+	AudioServer.add_bus_effect(i, lp)
+	AudioServer.add_bus_effect(i, AudioEffectHardLimiter.new())   # så att basen inte klipper
+	return name

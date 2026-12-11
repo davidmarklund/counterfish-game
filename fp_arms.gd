@@ -2,9 +2,15 @@ extends Node3D
 ## Händerna i förstapersonsvyn: figurmodellens underarmar och händer (med
 ## fingrar), i lagets kläder och handskar. Resten av kroppen ritas inte.
 ##
-## Noden läggs i ett vapens viewmodel (weapon.gd). Armarna sträcks ut till
-## greppen med en enkel tvåleds-IK och fingrarna böjs runt greppet. Poseringen
-## görs en gång per vapen; sedan följer armarna vapnets rörelser som barn.
+## Noden läggs i ett vapens viewmodel (weapon.gd). Händerna sitter fast på
+## vapnet och följer det. Armarna sträcks ut till dem med en tvåleds-IK som
+## räknas om varje bildruta (update), och fingrarna böjs en gång per vapen
+## efter greppet (grip).
+##
+## Axeln syns aldrig, så den ligger fritt bakom handen i en fast riktning mot
+## kameran: armen följer med när vapnet flyttas men svänger inte in i bild
+## när det vrids. Ska hela armen röra sig (knivens attacker) styrs axel och
+## armbåge i stället utifrån med move_anchor.
 
 const MODEL := preload("res://models/soldier.glb")
 const SHADER := preload("res://soldier.gdshader")
@@ -12,7 +18,11 @@ const LOOKS := preload("res://soldier.gd").LOOKS
 
 # delas av alla vapen: ett material, och armarna utplockade ur kroppen en gång
 const ARM_SCALE := 0.95             # armarnas storlek (lång nog att gå ut ur bild)
-const HAND_SCALE := 0.7             # händernas storlek (figuren har stora händer)
+const HAND_SCALE := 0.8             # händernas storlek: som en verklig hand mot vapnen, så att fingrarna når runt greppen
+const REST_REACH := 0.92            # hur utsträckt armen är (1 = rak)
+const MAX_REACH := 0.98             # styrd arm: längre bort än så följer axeln med handen
+const MIN_REACH := 0.45             # styrd arm: närmare än så trycks axeln undan
+const FOREARM_TWIST := 1.0          # hur mycket av handens vridning underarmen tar
 static var material: ShaderMaterial
 static var _meshes := {}
 
@@ -161,60 +171,108 @@ func hide_arm(side: String) -> void:
 
 
 ## Sträck armen så att handflatans mitt hamnar i target (vapnets koordinater).
-## fingers = riktningen från handled till fingrar, palm = dit handflatan
+## fingers = riktningen från handled till knogar, palm = dit handflatan
 ## vetter (båda i vapnets koordinater, så handen följer vapnet), elbow = åt
-## vilket håll armbågen pekar (i kamerans koordinater). curl = fingrarnas böjning,
-## thumb = tummens inåtfällning (x, radianer) och böjning i förhållande till
-## fingrarnas (y).
-func grip(side: String, target: Vector3, fingers: Vector3, palm: Vector3, elbow: Vector3, curl := 1.1, thumb := Vector2(-1.0, 0.2)) -> void:
-	_grips[side] = [target, fingers, palm, elbow]
-	var f_pv := _solve(side)
-	# fingrarna böjs mot handflatan, tummen mindre (i handens egen rymd, så
-	# det görs en gång)
-	var side_axis: Vector3 = f_pv[0].cross(f_pv[1]).normalized()
-	for finger in ["index", "middle", "ring", "pinky", "thumb"]:
-		var amount := curl * (thumb.y if finger == "thumb" else 1.0)
-		for j in [1, 2, 3]:
-			var b := skeleton.find_bone("%s_0%d_%s" % [finger, j, side])
-			if b < 0:
-				continue
-			# från viloläget, så att resultatet inte beror på en tidigare böjning
-			skeleton.set_bone_pose_rotation(b, skeleton.get_bone_rest(b).basis.get_rotation_quaternion())
-			var g := _global_of(b)
-			var axis := (g.basis.inverse() * side_axis).normalized()
-			var sign := 1.0 if side == "r" else -1.0
-			var q := Quaternion(axis, amount * sign)
-			if finger == "thumb" and j == 1:
-				# tummen fälls också in över fingrarna (runt handens längdaxel)
-				var along: Vector3 = (g.basis.inverse() * (f_pv[0] as Vector3)).normalized()
-				q = Quaternion(along, thumb.x * sign) * q
+## vilket håll armbågen pekar (i kamerans koordinater).
+##
+## Anropas med vapnet i viloläget: axelns, armbågens och handledens lägen
+## därifrån sparas (anchor) och är de som move_anchor utgår från.
+##
+## pose beskriver fingrarna (allt är valfritt):
+##   "curl": böjning i radianer. Ett tal för alla leder, tre tal (knoge,
+##       mellanled, ytterled) för alla fingrar, eller fyra värden (pek-,
+##       lång-, ring- och lillfinger) som vart och ett är ett tal eller tre.
+##   "spread": fyra vinklar, fingrets riktning i sidled (plus = mot tummen).
+##   "thumb": tre riktningar i vapnets koordinater, en per led från
+##       tumroten och ut. Tummen läggs alltså dit vapnet har plats för den.
+##   "back": åt vilket håll axeln ligger från handen (kamerans koordinater).
+func grip(side: String, target: Vector3, fingers: Vector3, palm: Vector3, elbow: Vector3, pose := {}) -> void:
+	_grips[side] = [target, fingers, palm, elbow, pose.get("back")]
+	_anchors.erase(side)       # viloläget sparas om från det här greppet
+	_anchor_moves.erase(side)
+	_solve(side)
+	# Fingrarnas ben har samma axlar på båda händerna: x är böjaxeln (plus
+	# böjer mot handflatan), y pekar längs fingret och z mot handflatan.
+	var curl = pose.get("curl", 1.1)
+	var spread: Array = pose.get("spread", [0.0, 0.0, 0.0, 0.0])
+	var toward_thumb := -1.0 if side == "r" else 1.0
+	for i in 4:
+		var c = curl[i] if curl is Array and curl.size() == 4 else curl
+		for j in 3:
+			var b := skeleton.find_bone("%s_0%d_%s" % [FINGERS[i], j + 1, side])
+			var q := Quaternion(Vector3.RIGHT, c[j] if c is Array else c)
+			if j == 0:
+				q = Quaternion(Vector3.BACK, float(spread[i]) * toward_thumb) * q
 			skeleton.set_bone_pose_rotation(b, skeleton.get_bone_rest(b).basis.get_rotation_quaternion() * q)
+	# Tummen: varje led riktas dit den ska peka, från tumroten och ut.
+	var dirs: Array = pose.get("thumb", [])
+	var to_skel := _to_skel().basis
+	for j in 3:
+		var b := skeleton.find_bone("thumb_0%d_%s" % [j + 1, side])
+		var rest := skeleton.get_bone_rest(b).basis.get_rotation_quaternion()
+		skeleton.set_bone_pose_rotation(b, rest)
+		if j >= dirs.size():
+			if j > 0:        # ingen riktning given: lätt böjd, som en vilande tumme
+				skeleton.set_bone_pose_rotation(b, rest * Quaternion(Vector3.RIGHT, 0.25))
+			continue
+		var g := _global_of(b)
+		var want := (to_skel * (dirs[j] as Vector3)).normalized()
+		var turned := Basis(Quaternion(g.basis.y.normalized(), want)) * g.basis
+		var parent := _global_of(skeleton.get_bone_parent(b))
+		skeleton.set_bone_pose_rotation(b, (parent.basis.inverse() * turned).get_rotation_quaternion())
+
+
+const FINGERS := ["index", "middle", "ring", "pinky"]
 
 
 var _grips := {}
+var _anchors := {}               # sida -> [axel, armbåge, handled] i kamerans koordinater, från viloläget
+var _anchor_moves := {}          # sida -> hur axel och armbåge flyttats därifrån (move_anchor)
 
 
-## Lägger om armarna efter vapnets nya läge: händerna följer vapnet men
-## axlarna och armbågarna står still i förhållande till kameran, så att
-## armen inte svänger in i bild när vapnet vrids (kniven, uppdragning).
+## Axelns, armbågens och handledens lägen i viloläget, i kamerans koordinater.
+func anchor(side: String) -> Array:
+	return _anchors.get(side, [])
+
+
+## Styr armen utifrån: axeln och armbågen läggs där xf ställer dem, räknat
+## från viloläget i kamerans koordinater. Flyttas vapnet med samma rörelse
+## rör sig armen som en stel kropp, och med en vridning runt armbågen svänger
+## bara underarmen. Gäller tills release_anchor anropas.
+func move_anchor(side: String, xf: Transform3D) -> void:
+	_anchor_moves[side] = xf
+
+
+## Släpper armen igen: axeln följer handen som vanligt.
+func release_anchor(side: String) -> void:
+	_anchor_moves.erase(side)
+
+
+## Lägger om armarna efter vapnets nya läge: händerna följer vapnet, medan
+## axelns och armbågens håll ligger fast i förhållande till kameran. Armen
+## svänger alltså inte in i bild när vapnet vrids (uppdragning, omladdning).
 func update() -> void:
 	for side in _grips:
 		if _arm[side].visible:
 			_solve(side)
 
 
-func _solve(side: String) -> Array:
-	var target: Vector3 = _grips[side][0]
-	var fingers: Vector3 = _grips[side][1]
-	var palm: Vector3 = _grips[side][2]
-	var elbow: Vector3 = _grips[side][3]
-	# från vapnets koordinater till skelettets (skelettet kan ligga i en mellannod)
+## Från vapnets koordinater till skelettets (skelettet kan ligga i en mellannod)
+func _to_skel() -> Transform3D:
 	var chain := skeleton.transform
 	var p := skeleton.get_parent()
 	while p != self:
 		chain = (p as Node3D).transform * chain
 		p = p.get_parent()
-	var to_skel := (transform * chain).affine_inverse()
+	return (transform * chain).affine_inverse()
+
+
+func _solve(side: String) -> void:
+	var target: Vector3 = _grips[side][0]
+	var fingers: Vector3 = _grips[side][1]
+	var palm: Vector3 = _grips[side][2]
+	var elbow: Vector3 = _grips[side][3]
+	var to_skel := _to_skel()
 	# kamerans riktningar i vapnets rymd (vapnet är barn till kameran)
 	var from_cam: Basis = (get_parent() as Node3D).basis.inverse()
 	# riktningar och punkter i skelettets rymd
@@ -239,23 +297,56 @@ func _solve(side: String) -> Array:
 	var palm_off := (r_mid.origin - r_ha.origin) * 0.55 * HAND_SCALE / ARM_SCALE
 	var wrist := t - rot * palm_off
 	# tvåleds-IK: överarm och underarm
-	# Axeln syns inte, så den läggs fritt bakom handen (bakåt, nedåt, utåt)
-	# och armen böjs lagom. Då når handen alltid greppet.
 	var la := r_up.origin.distance_to(r_lo.origin)
 	var lb := r_lo.origin.distance_to(r_ha.origin)
-	var out_x := 0.35 if side == "r" else -0.35
-	var back := (to_skel.basis * (from_cam * Vector3(out_x, -0.55, 1.0))).normalized()
-	var a := wrist + back * (la + lb) * 0.92
+	var reach := la + lb
+	var cam_to_skel := to_skel * (get_parent() as Node3D).transform.affine_inverse()
+	var a: Vector3
+	var pole: Vector3
+	if _anchor_moves.has(side) and _anchors.has(side):
+		# Styrd arm: axeln och armbågen ligger där move_anchor ställt dem.
+		# Når armen inte fram (eller blir för hopvikt) flyttas den i sin
+		# helhet längs linjen mellan axel och hand.
+		var moved: Transform3D = _anchor_moves[side]
+		a = cam_to_skel * (moved * (_anchors[side][0] as Vector3))
+		var elbow_at: Vector3 = cam_to_skel * (moved * (_anchors[side][1] as Vector3))
+		var to_wrist := wrist - a
+		var dist := to_wrist.length()
+		var want := clampf(dist, reach * MIN_REACH, reach * MAX_REACH)
+		if dist > 1e-5 and not is_equal_approx(dist, want):
+			var shift := to_wrist / dist * (dist - want)
+			a += shift
+			elbow_at += shift
+		pole = elbow_at - a
+	else:
+		# Axeln läggs bakom handen (bakåt, nedåt, utåt) och armen böjs lagom.
+		# Då når handen alltid greppet.
+		var back_cam: Vector3 = _grips[side][4] if _grips[side][4] != null else Vector3(0.35 if side == "r" else -0.35, -0.55, 1.0)
+		a = wrist + (to_skel.basis * (from_cam * back_cam)).normalized() * reach * REST_REACH
+		pole = e
 	var d := a.distance_to(wrist)
 	var dir := (wrist - a).normalized()
 	var cos_a := clampf((la * la + d * d - lb * lb) / (2.0 * la * d), -1.0, 1.0)
-	var pole := (e - dir * e.dot(dir)).normalized()
+	pole -= dir * pole.dot(dir)
+	if pole.length() < 1e-5:
+		pole = e - dir * e.dot(dir)
+	pole = pole.normalized()
 	var elbow_pos := a + dir * la * cos_a + pole * la * sqrt(1.0 - cos_a * cos_a)
+	if not _anchors.has(side):
+		var skel_to_cam := cam_to_skel.affine_inverse()
+		_anchors[side] = [skel_to_cam * a, skel_to_cam * elbow_pos, skel_to_cam * wrist]
 	var up_b := Basis(Quaternion((r_lo.origin - r_up.origin).normalized(), (elbow_pos - a).normalized())) * r_up.basis
 	var up_g := Transform3D(up_b, a)
 	var lo_g := up_g * (r_up.affine_inverse() * r_lo)
 	var lo_b := Basis(Quaternion((lo_g.basis * (r_lo.basis.inverse() * (r_ha.origin - r_lo.origin))).normalized(),
 		(wrist - elbow_pos).normalized())) * lo_g.basis
+	# Underarmen vrids med handen runt sin egen axel, som en riktig underarm.
+	# Annars hamnar hela vridningen i handleden och huden där snor sig.
+	var ax := (wrist - elbow_pos).normalized()
+	var straight := lo_b * (r_lo.basis.inverse() * r_ha.basis)      # handen utan handledsrörelse
+	var q := (hand_basis * straight.inverse()).get_rotation_quaternion()
+	var twist := 2.0 * atan2(Vector3(q.x, q.y, q.z).dot(ax), q.w)
+	lo_b = Basis(ax, wrapf(twist, -PI, PI) * FOREARM_TWIST) * lo_b
 	lo_g = Transform3D(lo_b, elbow_pos)
 	# nyckelbenet följer med axeln, annars dras axelns hud mot kroppen
 	var cl := skeleton.get_bone_parent(up)
@@ -264,7 +355,6 @@ func _solve(side: String) -> Array:
 	_set_global(up, up_g)
 	_set_global(lo, lo_g)
 	_set_global(ha, Transform3D(hand_basis, wrist))
-	return [f, pv]
 
 
 static func _frame(f: Vector3, p: Vector3) -> Basis:

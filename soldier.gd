@@ -9,12 +9,16 @@ extends Node3D
 ##
 ## Benen följer rörelsen (stå, gå, springa, ducka, hoppa) och överkroppen
 ## följer siktet. När benen springer åt sidan vrids överkroppen tillbaka så
-## att vapnet alltid pekar dit spelaren tittar.
+## att vapnet alltid pekar dit spelaren tittar. Armarna läggs sedan efter
+## vapnet (soldier_hold.gd): gevär mot axeln med båda händerna, pistol och
+## kniv i höger hand.
 ##
 ## Träffzonerna sitter fast i skelettet, så att det man ser är det man träffar.
 
 const MODEL := preload("res://models/soldier.glb")
 const SHADER := preload("res://soldier.gdshader")
+const WG := preload("res://weapon_grips.gd")
+const HOLD := preload("res://soldier_hold.gd")
 
 # Kläder per lag: byxor, tröja, handskar/kängor, luva
 const LOOKS := {
@@ -23,9 +27,12 @@ const LOOKS := {
 	2: [Color(0.10, 0.12, 0.17), Color(0.13, 0.16, 0.23), Color(0.05, 0.05, 0.06), Color(0.06, 0.06, 0.07)],
 }
 
-# Benen som överkroppens animationer (sikte, skott) styr
-const UPPER := ["spine_01", "spine_02", "spine_03", "neck_01", "Head", "clavicle_l", "upperarm_l", "lowerarm_l",
-	"hand_l", "clavicle_r", "upperarm_r", "lowerarm_r", "hand_r"]
+# Benen som siktets animation styr. Vänster arm är bara med när vapnet hålls
+# med båda händerna; annars följer den benens animation.
+const UPPER := ["spine_01", "spine_02", "spine_03", "neck_01", "Head", "clavicle_r", "upperarm_r", "lowerarm_r", "hand_r"]
+const LEFT_ARM := ["clavicle_l", "upperarm_l", "lowerarm_l", "hand_l"]
+const FINGER_BONES := ["index", "middle", "pinky", "ring", "thumb"]
+const KICK_TIME := 0.16              # så länge syns rekylen efter ett skott
 
 # Animationernas hastighet i spelets enheter (m/s): där ska de spelas i 1x
 const WALK_SPEED := 2.9
@@ -48,6 +55,9 @@ var _eye_mat: ShaderMaterial
 var _gear_mats: Array = []
 var _attach := {}
 var _twist: Node
+var _hold: HOLD                      # soldier_hold.gd: armarna och händerna på vapnet
+var _upper: AnimationNodeBlend2
+var _kick := 0.0                     # rekyl, 1 -> 0
 var _leg := 0.0                      # hur mycket benen är vridna från blicken
 var _air := 0.0
 var _anim_acc := randf() * 0.05      # tid sedan skelettet räknades om (spritt mellan figurer)
@@ -76,12 +86,15 @@ func _ready() -> void:
 			h.queue_free()
 	_dress()
 	_build_gear()
+	_build_tree()
+	# efter animationen: först ryggens vridning, sedan armarna på vapnet
+	_twist = preload("res://soldier_twist.gd").new()
+	skeleton.add_child(_twist)
+	_hold = HOLD.new()
+	skeleton.add_child(_hold)
 	_build_gun()
 	if hitboxes:
 		_build_hitboxes()
-	_build_tree()
-	_twist = preload("res://soldier_twist.gd").new()
-	skeleton.add_child(_twist)
 
 
 func _dress() -> void:
@@ -236,30 +249,28 @@ func _boots(m: Material) -> void:
 
 func _build_gun() -> void:
 	gun = Node3D.new()
-	# pipan längs handen (som i T-posen pekar ut åt -X), lite framför handflatan
-	_place("hand_r", gun, Transform3D(Basis(Vector3.UP, PI / 2), Vector3(-0.8, 1.44, -0.04)))
+	_bone("hand_r").add_child(gun)
+	_hold.gun_node = gun
 	set_gun(gun_kind if gun_kind != 0 else (4 if team == 2 else 1))
 
 
 ## Vapnet i handen (weapon.gd:s nummer: 1 AK, 2 Glock, 3 kniv, 4 M4A1, 5 USP).
-## Modellen ligger med pipan framåt (-z) och greppet i handen.
+## Det sitter i höger hand med samma grepp som i förstapersonsvyn, och
+## armarna läggs efter det (soldier_hold.gd).
 func set_gun(kind: int) -> void:
-	if kind == _shown_gun or gun == null:
+	if kind == _shown_gun or gun == null or not WG.GRIPS.has(kind):
 		return
 	_shown_gun = kind
 	gun_kind = kind
 	for c in gun.get_children():
 		if c.has_meta("model"):
 			c.queue_free()
-	var g := preload("res://weapon_models.gd").gun(kind)
-	var size: Vector3 = g.get_meta("size")
-	g.rotation.y = PI / 2
-	# greppet sitter ungefär en tredjedel in från bakänden på gevären,
-	# längst bak på pistolerna och kniven
-	var grip := 0.2 if kind in [1, 4] else 0.3
-	g.position = Vector3(0, size.y * 0.25, -size.x * grip)
+	# noden gun är vapnets koordinater (pipan mot -z); _hold lägger den i handen
+	var g := WG.model(kind, WG.WM.LENGTH[kind] * HOLD.GUN_SCALE)
 	g.set_meta("model", true)
 	gun.add_child(g)
+	_hold.set_kind(skeleton, kind)
+	_aim_left_arm(WG.GRIPS[kind].has("l"))
 
 
 func _hitbox(bone: String, group: String, size: Vector3, pos: Vector3) -> void:
@@ -318,20 +329,16 @@ func _build_tree() -> void:
 	bt.connect_node("aim", 0, "aim_down")
 	bt.connect_node("aim", 1, "aim_mid")
 	bt.connect_node("aim", 2, "aim_up")
-	var upper := AnimationNodeBlend2.new()
-	_filter_upper(upper)
-	bt.add_node("upper", upper)
+	_upper = AnimationNodeBlend2.new()
+	_upper.filter_enabled = true
+	for b in UPPER:
+		_upper.set_filter_path(_bone_path(b), true)
+	for b in _finger_bones("r"):
+		_upper.set_filter_path(_bone_path(b), true)
+	bt.add_node("upper", _upper)
 	bt.connect_node("upper", 0, "air")
 	bt.connect_node("upper", 1, "aim")
-	var shoot := AnimationNodeOneShot.new()
-	shoot.fadein_time = 0.02
-	shoot.fadeout_time = 0.12
-	_filter_upper(shoot)
-	bt.add_node("shoot", shoot)
-	bt.add_node("shot", _clip("Pistol_Shoot"))
-	bt.connect_node("shoot", 0, "upper")
-	bt.connect_node("shoot", 1, "shot")
-	bt.connect_node("output", 0, "shoot")
+	bt.connect_node("output", 0, "upper")
 	tree = AnimationTree.new()
 	tree.tree_root = bt
 	_model.add_child(tree)
@@ -380,14 +387,23 @@ func _clip(name: String) -> AnimationNodeAnimation:
 	return n
 
 
-func _filter_upper(n: AnimationNode) -> void:
-	n.filter_enabled = true
-	for b in UPPER:
-		n.set_filter_path(NodePath("Armature/Skeleton3D:" + b), true)
-	for side in ["l", "r"]:
-		for f in ["index", "middle", "pinky", "ring", "thumb"]:
-			for i in range(1, 4):
-				n.set_filter_path(NodePath("Armature/Skeleton3D:%s_0%d_%s" % [f, i, side]), true)
+func _bone_path(bone: String) -> NodePath:
+	return NodePath("Armature/Skeleton3D:" + bone)
+
+
+func _finger_bones(side: String) -> Array:
+	var out := []
+	for f in FINGER_BONES:
+		for i in range(1, 4):
+			out.append("%s_0%d_%s" % [f, i, side])
+	return out
+
+
+## Vänster arm: med i siktets animation (och läggs sedan på vapnet), eller
+## fri att följa benens animation när vapnet hålls med bara höger hand.
+func _aim_left_arm(on: bool) -> void:
+	for b in LEFT_ARM + _finger_bones("l"):
+		_upper.set_filter_path(_bone_path(b), on)
 
 
 ## Anropas varje bildruta. vel är farten i världen (m/s), yaw blickens
@@ -409,6 +425,10 @@ func animate(dt: float, vel: Vector3, yaw: float, pitch: float, duck: float, air
 	_leg = lerp_angle(_leg, leg, 1.0 - exp(-12.0 * dt))
 	_model.rotation.y = PI + _leg
 	_twist.yaw = -_leg
+	_hold.yaw = -_leg
+	_hold.pitch = deg_to_rad(pitch)
+	_kick = maxf(_kick - dt / KICK_TIME, 0.0)
+	_hold.kick = _kick * _kick       # slår till direkt och ebbar ut
 	# duckad lutar höften framåt: rätta upp överkroppen igen
 	_twist.pitch = duck * 0.35
 	tree.set("parameters/stand/blend_position", speed)
@@ -422,8 +442,14 @@ func animate(dt: float, vel: Vector3, yaw: float, pitch: float, duck: float, air
 	tree.set("parameters/aim/blend_amount", clampf(pitch / 110.0, -1.0, 1.0))
 
 
+## Ett skott: vapnet rycker till i händerna.
 func fire() -> void:
-	tree.set("parameters/shoot/request", AnimationNodeOneShot.ONE_SHOT_REQUEST_FIRE)
+	_kick = 1.0
+
+
+## Knivens attack: ett stick, eller ett hugg (heavy), som tar time sekunder.
+func attack(heavy: bool, time: float) -> void:
+	_hold.attack(heavy, time)
 
 
 func set_flash(c: Color) -> void:
@@ -434,17 +460,20 @@ func set_flash(c: Color) -> void:
 		m.emission = c
 
 
-## Spelaren dog: dödsanimationen, utan träd och vridning.
+## Spelaren dog: dödsanimationen, utan träd och vridning. Armarna följer
+## animationen, men handen håller kvar greppet om vapnet.
 func die() -> void:
 	tree.active = false
 	_twist.yaw = 0.0
 	_twist.pitch = 0.0
+	_hold.limp = true
 	anim.play("Death01")
 
 
 ## Upp igen efter die() (övningsbotarna)
 func revive() -> void:
 	anim.stop()
+	_hold.limp = false
 	tree.active = true
 
 

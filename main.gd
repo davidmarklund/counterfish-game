@@ -19,10 +19,14 @@ var map_gun_spots: Array = []     # [plats, vridning] för banans vapen
 var on_aim := true
 var menu
 var pause
+var chat                          # chatten och händelser som att någon gick med
 var profile
 
 const AIM := Vector3(0, 0, 100)    # aim-banans mitt
-const AIM_SPAWN := Vector3(-3.0, 0.43, 111.25)
+# Låga lådor vid kanten på bakre avsatsen, [x, bredd] på lag 1:s sida. Man
+# startar bakom en av dem, se aim_spawns().
+const AIM_LEDGE_H := 96.0          # bakre avsatsens höjd i u
+const AIM_LEDGE_CRATES := [[-8.6, 1.2], [-6.2, 1.0], [-2.0, 1.4], [2.4, 1.0], [6.2, 1.2]]
 const TEST_SPAWN := Vector3(-9, 0.02, 6)
 var quality := 1
 var _quality_manual := false
@@ -30,6 +34,7 @@ var _fps_time := 0.0
 var _fps_frames := 0
 var _warmup := 2.0
 var _grid: Shader = preload("res://grid.gdshader")
+var _warehouse: Shader = preload("res://warehouse.gdshader")
 var net                            # nätverket (net.gd), finns både på servern och hos klienterna
 var remotes := {}                  # andra spelare: id -> remote_player.gd
 var _deaths := {}                  # antal dödsfall per spelare, för döda kroppar
@@ -81,6 +86,14 @@ func _ready() -> void:
 
 	menu = preload("res://menu.gd").new()
 	add_child(menu)
+	chat = preload("res://chat.gd").new()
+	add_child(chat)
+	chat.sent.connect(func(t: String) -> void: net.send_chat(t))
+	chat.closed.connect(func() -> void:
+		if not menu.visible and not pause.visible:
+			player.input_enabled = true)
+	net.chat.connect(func(_id: int, pname: String, team: int, text: String) -> void: chat.add_chat(pname, team, text))
+	net.notice.connect(func(text: String) -> void: chat.add_notice(text))
 	pause = preload("res://pause.gd").new()
 	add_child(pause)
 	pause.resume_pressed.connect(_resume)
@@ -273,6 +286,8 @@ func _collect_materials(n: Node, out: Dictionary) -> void:
 
 
 func _open_menu(lookup := true) -> void:
+	if chat.is_open():
+		chat.close()
 	if net.online():
 		net.leave()
 		_clear_remotes()
@@ -305,8 +320,13 @@ func quality_name() -> String:
 
 func _go_to_map(aim: bool) -> void:
 	on_aim = aim
-	player.spawn_pos = AIM_SPAWN if aim else TEST_SPAWN
-	player.spawn_yaw = 0.0 if aim else -60.0
+	if aim:
+		player.pick_spawn = _pick_spawn    # ny plats varje gång man börjar om
+		_pick_spawn()
+	else:
+		player.pick_spawn = Callable()
+		player.spawn_pos = TEST_SPAWN
+		player.spawn_yaw = -60.0
 	player.global_position = player.spawn_pos
 	player.yaw = player.spawn_yaw
 	player.pitch = 0.0
@@ -519,6 +539,11 @@ func _unhandled_input(event: InputEvent) -> void:
 					_resume()
 				elif not menu.visible:
 					_open_pause()
+			KEY_Y:                   # chatta med alla
+				if not menu.visible and player.input_enabled and net.online():
+					player.input_enabled = false
+					chat.open()
+					get_viewport().set_input_as_handled()
 			KEY_T:
 				if not menu.visible and player.input_enabled:
 					spray()
@@ -664,7 +689,20 @@ func _mat(base: Color, cell := 1.0, rough := 0.85, metal := 0.0) -> ShaderMateri
 	return m
 
 
-func _box(center: Vector3, size: Vector3, mat: Material, rot_z_deg := 0.0, surface := "", rot_y_deg := 0.0) -> StaticBody3D:
+## Material för lagerlokalen (Aim), se warehouse.gdshader.
+## kind: 0 vägg, 1 golv, 2 trägolv, 3 trälåda, 4 container.
+func _wh_mat(kind: int) -> ShaderMaterial:
+	var m := ShaderMaterial.new()
+	m.shader = _warehouse
+	m.set_shader_parameter("kind", kind)
+	m.set_shader_parameter("center_z", AIM.z)
+	return m
+
+
+## radius: rundade kanter i meter (bara lagerlokalens material).
+## variant: lådans utseende, t.ex. mörk trälåda eller grön container.
+func _box(center: Vector3, size: Vector3, mat: Material, rot_z_deg := 0.0, surface := "", rot_y_deg := 0.0,
+		radius := 0.0, variant := 0) -> StaticBody3D:
 	var body := StaticBody3D.new()
 	body.position = center
 	body.rotation.z = deg_to_rad(rot_z_deg)
@@ -688,7 +726,7 @@ func _box(center: Vector3, size: Vector3, mat: Material, rot_z_deg := 0.0, surfa
 		# ritas ihop med alla andra block med samma material, se _bake_static()
 		if not _static_batches.has(mat):
 			_static_batches[mat] = []
-		_static_batches[mat].append([body.transform, size])
+		_static_batches[mat].append([body.transform, size, radius, variant])
 	add_child(body)
 	return body
 
@@ -704,16 +742,87 @@ var _baked := false
 func _bake_static() -> void:
 	for mat in _static_batches:
 		var st := SurfaceTool.new()
+		var wh: bool = mat is ShaderMaterial and mat.shader == _warehouse
+		if wh:
+			st.begin(Mesh.PRIMITIVE_TRIANGLES)
 		for e in _static_batches[mat]:
-			var bm := BoxMesh.new()
-			bm.size = e[1]
-			st.append_from(bm, 0, e[0])
+			if wh:
+				_append_box(st, e[0], e[1], e[2], e[3])
+			else:
+				var bm := BoxMesh.new()
+				bm.size = e[1]
+				st.append_from(bm, 0, e[0])
 		var mi := MeshInstance3D.new()
 		mi.mesh = st.commit()
 		mi.material_override = mat
 		add_child(mi)
 	_static_batches.clear()
 	_baked = true
+
+
+## Lägger till ett block med rundade kanter. Varje sida är ett rutnät som är
+## tätt närmast kanterna, och punkterna där skjuts in till en kvartscirkel med
+## radien r. UV får sidans koordinater i meter (0..bredd, 0..höjd, där höjden
+## går uppåt på sidorna) och UV2 sidans storlek plus variant * 100, så att
+## lådmönstret i warehouse.gdshader vet var kanterna är.
+func _append_box(st: SurfaceTool, xf: Transform3D, size: Vector3, r: float, variant: int) -> void:
+	var h := size * 0.5
+	r = minf(r, minf(h.x, minf(h.y, h.z)) * 0.5)
+	var seg := 3 if r > 0.0 else 0
+	var inner := h - Vector3(r, r, r)
+	for a in 3:
+		# sidans två andra axlar: (u, v), v uppåt på stående sidor
+		var ax_u: int = 2 if a == 0 else 0
+		var ax_v: int = 2 if a == 1 else 1
+		for s: float in [-1.0, 1.0]:
+			var tu := _bands(h[ax_u], r, seg)
+			var tv := _bands(h[ax_v], r, seg)
+			var uv2 := Vector2(size[ax_u] + variant * 100.0, size[ax_v])
+			var grid := []
+			for i in tu.size():
+				var row := []
+				for j in tv.size():
+					var p := Vector3()
+					p[a] = s * h[a]
+					p[ax_u] = tu[i]
+					p[ax_v] = tv[j]
+					var n := Vector3()
+					n[a] = s
+					var q := p
+					if r > 0.0:
+						q = p.clamp(-inner, inner)
+						n = (p - q).normalized()
+						q += n * r
+					row.append([xf * q, (xf.basis * n).normalized(), Vector2(tu[i] + h[ax_u], tv[j] + h[ax_v])])
+				grid.append(row)
+			for i in tu.size() - 1:
+				for j in tv.size() - 1:
+					_box_tri(st, grid[i][j], grid[i + 1][j], grid[i + 1][j + 1], uv2)
+					_box_tri(st, grid[i][j], grid[i + 1][j + 1], grid[i][j + 1], uv2)
+
+
+func _bands(half: float, r: float, seg: int) -> Array:
+	if seg == 0:
+		return [-half, half]
+	var t := []
+	for k in seg + 1:
+		t.append(-half + r * k / seg)
+	for k in seg + 1:
+		t.append(half - r + r * k / seg)
+	return t
+
+
+func _box_tri(st: SurfaceTool, v0: Array, v1: Array, v2: Array, uv2: Vector2) -> void:
+	var n: Vector3 = v0[1] + v1[1] + v2[1]
+	var order := [v0, v1, v2]
+	# framsidan ska vara medurs sedd utifrån
+	if (v1[0] - v0[0]).cross(v2[0] - v0[0]).dot(n) > 0.0:
+		order = [v0, v2, v1]
+	for v in order:
+		st.set_normal(v[1])
+		st.set_uv(v[2])
+		st.set_uv2(uv2)
+		st.add_vertex(v[0])
 
 
 func _crate(pos_xz: Vector2, units: float, mat: Material) -> void:
@@ -817,11 +926,12 @@ func _build_test_hall(floor_m: Material, wall_m: Material, concrete: Material, m
 
 func _build_aim_map() -> void:
 	var o := AIM
-	var floor_m := _mat(Color(0.5, 0.48, 0.44), 1.0, 0.9)
-	var wall_m := _mat(Color(0.56, 0.58, 0.6), 2.0, 0.85)
-	var step_m := _mat(Color(0.4, 0.41, 0.43), 0.5, 0.85)
-	var wood := _mat(Color(0.6, 0.39, 0.17), 0.4064, 0.7)
-	var green := _mat(Color(0.2, 0.4, 0.29), 0.5, 0.6, 0.3)
+	# Gammal lagerlokal i hamnen, se warehouse.gdshader
+	var floor_m := _wh_mat(1)
+	var wall_m := _wh_mat(0)
+	var step_m := _wh_mat(2)
+	var wood := _wh_mat(3)
+	var green := _wh_mat(4)
 
 	_box(o + Vector3(0, -0.5, 0), Vector3(26, 1, 26), floor_m)
 	for s: float in [1.0, -1.0]:
@@ -830,14 +940,27 @@ func _build_aim_map() -> void:
 
 	for s: float in [1.0, -1.0]:
 		var m := func(x: float, y: float, z: float) -> Vector3: return o + Vector3(x * s, y, z * s)
-		# startsida: ett lågt steg (16 u) längs hela kortsidan
-		_box(m.call(0, 8.0 * U, 11.25), Vector3(24.2, 16.0 * U, 1.7), step_m, 0.0, "concrete")
-		# hörnavsats, 32 u, med trappsteg (16 u) mot mitten och mot lådraden
-		_box(m.call(10.2, 16.0 * U, 7.575), Vector3(3.8, 32.0 * U, 5.65), step_m, 0.0, "concrete")
-		_box(m.call(10.2, 8.0 * U, 4.55), Vector3(3.8, 16.0 * U, 0.4), step_m, 0.0, "concrete")
-		_box(m.call(8.1, 8.0 * U, 7.575), Vector3(0.4, 16.0 * U, 5.65), step_m, 0.0, "concrete")
-		# två lådor på avsatsen
+		# bakre avsatsen (AIM_LEDGE_H) längs hela kortsidan, 2 m bakom lådraden:
+		# en betongvägg med trädäck. Man spawnar där uppe.
+		var lh := AIM_LEDGE_H * U
+		_box(m.call(0, (lh - 4.0 * U) * 0.5, 10.675), Vector3(24.2, lh - 4.0 * U, 2.85), wall_m, 0.0, "concrete")
+		_box(m.call(0, lh - 2.0 * U, 10.65), Vector3(24.2, 4.0 * U, 2.9), step_m, 0.0, "wood", 0.0, 0.02)
+		# låga lådor (40 u) vid kanten: skydd när man hukar, inte när man står
+		for c in AIM_LEDGE_CRATES:
+			_aim_crate(m.call(c[0], lh, 9.85), Vector2(c[1], 1.0), 40.0, wood)
+		# låg hörnavsats, 32 u, med trappsteg (16 u) mot mitten och mot lådraden
+		_box(m.call(10.2, 16.0 * U, 7.0), Vector3(3.8, 32.0 * U, 4.5), step_m, 0.0, "wood", 0.0, 0.02)
+		_box(m.call(10.2, 8.0 * U, 4.55), Vector3(3.8, 16.0 * U, 0.4), step_m, 0.0, "wood", 0.0, 0.02)
+		_box(m.call(8.1, 8.0 * U, 7.0), Vector3(0.4, 16.0 * U, 4.5), step_m, 0.0, "wood", 0.0, 0.02)
+		# två lådor på hörnavsatsen
 		_aim_crate(m.call(11.08, 32.0 * U, 8.13), Vector2(1.33, 1.33), 44.0, wood)
+		# trappan upp till bakre avsatsen i andra hörnet, bakom lådraden:
+		# 16 u per steg (50 cm djupa) så att sista steget når avsatsen vid z 9.25
+		var steps := int(AIM_LEDGE_H / 16.0) - 1
+		for i in steps:
+			var hs := 16.0 * (i + 1)
+			var zs := 9.25 - 0.5 * (steps - i)
+			_box(m.call(-11.0, hs * 0.5 * U, zs + 0.25), Vector3(2.2, hs * U, 0.5), step_m, 0.0, "wood", 0.0, 0.02)
 		_aim_crate(m.call(9.83, 32.0 * U, 6.17), Vector2(1.5, 1.5), 44.0, wood)
 		# lådraden: [x, z, bredd, djup, höjd i u, grön dubbelhög?]
 		for c in [
@@ -852,8 +975,10 @@ func _build_aim_map() -> void:
 		]:
 			var base: Vector3 = m.call(c[0], 0.0, c[1])
 			if c[5]:
-				_aim_crate(base, Vector2(c[2], c[3]), c[4], green, "metal")
-				_aim_crate(base + Vector3(0, c[4] * U, 0), Vector2(c[2], c[3]) * 0.94, c[4], green, "metal")
+				# containrar: ytterstapeln i lagets färg, den mittre grön
+				var v := 1 if c[0] > 0.0 else 0
+				_aim_crate(base, Vector2(c[2], c[3]), c[4], green, "metal", v)
+				_aim_crate(base + Vector3(0, c[4] * U, 0), Vector2(c[2], c[3]) * 0.94, c[4], green, "metal", v)
 			else:
 				_aim_crate(base, Vector2(c[2], c[3]), c[4], wood)
 
@@ -866,9 +991,26 @@ func _build_aim_map() -> void:
 	aim_targets.append(_spawn_target(o + Vector3(0, 0, -1.5), 0.0, Vector3(6, 0, 0)))
 
 
-func _aim_crate(bottom: Vector3, size: Vector2, units: float, mat: Material, surface := "wood") -> void:
+## Låda eller container. Kanternas rundning blandas mellan lådorna (trä 2-5 cm,
+## containrar 5-7 cm) och ungefär var fjärde trälåda blir mörk med järnband.
+## Det räknas fram ur platsen, så alla spelare ser samma bana.
+func _aim_crate(bottom: Vector3, size: Vector2, units: float, mat: Material, surface := "wood", variant := -1) -> void:
 	var h := units * U
-	_box(bottom + Vector3(0, h * 0.5, 0), Vector3(size.x, h, size.y), mat, 0.0, surface)
+	var k := fposmod(sin(bottom.x * 12.9898 + bottom.z * 78.233 + bottom.y * 3.7) * 43758.5453, 1.0)
+	var r := 0.05 + 0.02 * k if surface == "metal" else 0.02 + 0.03 * k
+	if variant < 0:
+		variant = 1 if k > 0.72 else 0
+	_box(bottom + Vector3(0, h * 0.5, 0), Vector3(size.x, h, size.y), mat, 0.0, surface, 0.0, r, variant)
+
+
+## Lagets startplatser: [plats, yaw]. En bakom varje låg låda på bakre
+## avsatsen, mellan lådan och väggen. Lag 2 står spegelvänt på andra sidan.
+static func aim_spawns(team: int) -> Array:
+	var s := -1.0 if team == 2 else 1.0
+	var out := []
+	for c: Array in AIM_LEDGE_CRATES:
+		out.append([AIM + Vector3(c[0] * s, AIM_LEDGE_H * U + 0.03, 11.25 * s), 180.0 if team == 2 else 0.0])
+	return out
 
 
 ## Vapnen på marken framför startsidorna: [plats, vridning i grader]. T:s
@@ -1133,6 +1275,7 @@ func _join(address: String) -> void:
 
 
 func _on_net_connected() -> void:
+	chat.clear()
 	menu.set_joining(false)
 	menu.set_status("")
 	menu.hide()
@@ -1150,19 +1293,31 @@ func _time_now() -> float:
 	return Time.get_ticks_msec() / 1000.0
 
 
+## Slumpar en av lagets startplatser på aim-banan till nästa start (när man
+## kommer in, byter lag eller börjar om efter en död). Platser där någon
+## redan står väljs bort, så att två inte börjar på samma ställe.
+func _pick_spawn() -> void:
+	var spots := aim_spawns(net.my_team if net.online() else 1)
+	var free := []
+	for s: Array in spots:
+		var taken := false
+		for r in remotes.values():
+			var d: Vector3 = r.global_position - s[0]
+			if r.visible and Vector2(d.x, d.z).length() < 1.0:
+				taken = true
+		if not taken:
+			free.append(s)
+	var pick: Array = (spots if free.is_empty() else free).pick_random()
+	player.spawn_pos = pick[0]
+	player.spawn_yaw = pick[1]
+
+
 ## Startplats och vapen efter laget: lag 1 på ena kortsidan, lag 2
 ## spegelvänt på andra.
 func _spawn_online() -> void:
-	var offsets := [0.0, 2.0, -2.0, 4.0, -4.0, 6.0, -6.0, 8.0]
-	var p := AIM_SPAWN + Vector3(offsets[net.my_slot % offsets.size()], 0, 0)
-	var yaw := 0.0
-	if net.my_team == 2:
-		p = Vector3(2.0 * AIM.x - p.x, p.y, 2.0 * AIM.z - p.z)
-		yaw = 180.0
-	player.spawn_pos = p
-	player.spawn_yaw = yaw
-	player.global_position = p
-	player.yaw = yaw
+	_pick_spawn()
+	player.global_position = player.spawn_pos
+	player.yaw = player.spawn_yaw
 	player.pitch = 0.0
 	player.reset_state()
 	player.weapon.reset_loadout(net.my_team)

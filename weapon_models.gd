@@ -13,6 +13,7 @@ const LENGTH := {1: 0.88, 4: 0.84, 2: 0.186, 5: 0.194, 3: 0.3}
 
 static var _scenes := {}
 static var _mats := {}
+static var _mesh_mats := {}          # modellens mesh -> ett material per yta
 
 
 static func _scene(file: String) -> PackedScene:
@@ -78,8 +79,16 @@ static func _bounds(root: Node3D) -> AABB:
 static func fitted(file: String, length: float, shadow := false) -> Node3D:
 	var model: Node3D = _scene(file).instantiate()
 	for mi: MeshInstance3D in model.find_children("*", "MeshInstance3D", true, false):
-		for i in mi.mesh.get_surface_count():
-			mi.set_surface_override_material(i, _mat(mi.mesh.surface_get_material(i), mi.mesh, i))
+		# Färgerna räknas ur modellens hörnpunkter. Att läsa dem tvingar
+		# webbläsaren att vänta in grafikkortet (upp till 150 ms när någon
+		# annan byter vapen), så det görs en gång per modell, i förvärmningen.
+		var mats: Array = _mesh_mats.get(mi.mesh, [])
+		if mats.is_empty():
+			for i in mi.mesh.get_surface_count():
+				mats.append(_mat(mi.mesh.surface_get_material(i), mi.mesh, i))
+			_mesh_mats[mi.mesh] = mats
+		for i in mats.size():
+			mi.set_surface_override_material(i, mats[i])
 		if not shadow:
 			mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	var a := _bounds(model)

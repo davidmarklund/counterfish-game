@@ -285,22 +285,78 @@ func _movement_tests() -> void:
 		await _ticks(5)
 		_check("genomslag %s: skada" % spec[4], t.total_damage, spec[2], spec[3])
 
-	# aim-banan: trappan upp på hörnavsatsen (32 u) och startsidans steg (16 u)
+	# aim-banan: trappan upp på hörnavsatsen (32 u), att man inte kommer
+	# vidare upp därifrån, trappan i andra hörnet upp på bakre avsatsen
+	# (main.AIM_LEDGE_H), och att den inte går att hoppa upp på från golvet
 	await _place(main.AIM + Vector3(10.2, 0.02, 3.0), 180.0)
 	p.cmd_forward = 1.0
 	await _ticks(120)
 	p.cmd_forward = 0.0
 	await _ticks(20)
-	_check("aim: uppe på avsatsen via trappan (u)", p.global_position.y / U, 31.5, 32.5)
-	await _place(main.AIM + Vector3(-3.0, 0.02, 9.6), 180.0)
+	_check("aim: uppe på hörnavsatsen via trappan (u)", p.global_position.y / U, 31.5, 32.5)
+	await _place(main.AIM + Vector3(9.0, 32.0 * U + 0.02, 7.0), 180.0)
 	p.cmd_forward = 1.0
-	await _ticks(60)
+	p.cmd_jump = true
+	await _ticks(90)
+	p.cmd_forward = 0.0
+	p.cmd_jump = false
+	await _ticks(40)
+	_check("aim: hörnavsatsen leder inte upp (u)", p.global_position.y / U, 31.5, 32.5)
+	await _place(main.AIM + Vector3(-11.0, 0.02, 5.0), 180.0)
+	p.cmd_forward = 1.0
+	await _ticks(120)
 	p.cmd_forward = 0.0
 	await _ticks(20)
-	_check("aim: uppe på startsidan (u)", p.global_position.y / U, 15.5, 16.5)
+	_check("aim: uppe på bakre avsatsen (u)", p.global_position.y / U, main.AIM_LEDGE_H - 0.5, main.AIM_LEDGE_H + 0.5)
+	_check("aim: bakre avsatsen, z", p.global_position.z - main.AIM.z, 9.3, 12.1)
+	await _place(main.AIM + Vector3(-3.0, 0.02, 8.6), 180.0)
+	p.cmd_forward = 1.0
+	p.cmd_jump = true
+	await _ticks(60)
+	p.cmd_forward = 0.0
+	p.cmd_jump = false
+	await _ticks(40)
+	_check("aim: kommer inte upp på avsatsen med hopp (u)", p.global_position.y / U, -0.5, 0.5)
+	# startplatserna: fem per lag bakom de låga lådorna, fria att stå på
+	for team in [1, 2]:
+		var spots: Array = main.aim_spawns(team)
+		_check("aim: startplatser för lag %d (st)" % team, spots.size(), 5.0, 5.0)
+		var worst_y: float = main.AIM_LEDGE_H
+		var worst_slide := 0.0
+		for s: Array in spots:
+			await _place(s[0], s[1])
+			worst_slide = maxf(worst_slide, Vector2(p.global_position.x - s[0].x, p.global_position.z - s[0].z).length())
+			if absf(p.global_position.y / U - main.AIM_LEDGE_H) > absf(worst_y - main.AIM_LEDGE_H):
+				worst_y = p.global_position.y / U
+		_check("aim: lag %d spawnar uppe på avsatsen (u)" % team, worst_y, main.AIM_LEDGE_H - 0.5, main.AIM_LEDGE_H + 0.5)
+		_check("aim: lag %d står kvar på startplatsen (m)" % team, worst_slide, 0.0, 0.01)
+		_check("aim: lag %d på rätt sida (z)" % team, (p.global_position.z - main.AIM.z) * (1.0 if team == 1 else -1.0), 10.8, 11.7)
+	# varje omstart slumpar en ny plats: efter 60 har alla fem använts
+	var seen := {}
+	for i in 60:
+		p._respawn()
+		seen[p.global_position] = true
+	_check("aim: olika startplatser på 60 omstarter (st)", seen.size(), 5.0, 5.0)
+
+	# fotsteg: springer man hörs det, smyger (Shift) eller duckar man är det tyst
+	for spec in [["springer", false, false, 4, 8], ["smyger", true, false, 0, 0], ["duckar", false, true, 0, 0]]:
+		await _place(main.AIM + Vector3(-10.0, 0.02, 0.0), -90.0)
+		p.cmd_walk = spec[1]
+		p.cmd_duck = spec[2]
+		var s0: int = p.steps_played
+		p.cmd_forward = 1.0
+		await _ticks(200)
+		p.cmd_forward = 0.0
+		p.cmd_walk = false
+		_check("fotsteg på 2 s, %s (st)" % spec[0], p.steps_played - s0, spec[3], spec[4])
+	var fs = preload("res://footsteps.gd")
+	var space: PhysicsDirectSpaceState3D = p.get_world_3d().direct_space_state
+	_check("fotsteg: golvet är betong (1=ja)", float(fs.surface_at(space, main.AIM + Vector3(0, 0, 0)) == "concrete"), 1.0, 1.0)
+	_check("fotsteg: avsatsen är trä (1=ja)", float(fs.surface_at(space, main.AIM + Vector3(-3.0, main.AIM_LEDGE_H * U, 11.25)) == "wood"), 1.0, 1.0)
+	_check("fotsteg: containern är plåt (1=ja)", float(fs.surface_at(space, main.AIM + Vector3(-8.54, 128.0 * U, 5.71)) == "metal"), 1.0, 1.0)
 	var w0 = p.weapon
 	var n0: int = main.ground_guns.size()
-	await _place(main.AIM + Vector3(-3.0, 0.45, 11.25), 0.0)
+	await _place(main.AIM + Vector3(-3.0, main.AIM_LEDGE_H * U + 0.03, 11.25), 0.0)
 	p.cmd_drop = true
 	await _ticks(2)
 	p.cmd_drop = false
@@ -446,7 +502,7 @@ func _shots() -> void:
 		[Vector3(2, 0.02, 0.5), -135.0, 6.0],
 		[Vector3(11, 2.72, -5), 55.0, -18.0],
 		[Vector3(5, 0.02, 6.6), -90.0, 0.0],
-		[main.AIM_SPAWN, 0.0, -3.0],
+		[main.aim_spawns(1)[2][0], 0.0, -3.0],
 		[main.AIM + Vector3(0, 16.0, 17.0), 0.0, -48.0],
 	]
 	var i := 0

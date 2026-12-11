@@ -61,6 +61,7 @@ var _dead_left := 0.0
 var _dead_t := 0.0                   # 0 -> 1 medan vyn faller
 var spawn_pos := SPAWN               # main ändrar den när man byter bana
 var spawn_yaw := -60.0
+var pick_spawn := Callable()        # main: väljer ny spawn_pos/spawn_yaw inför varje start
 var last_damage := 0.0
 
 signal died(attacker: int, head: bool)   # attacker 0 = fallet
@@ -107,6 +108,11 @@ var _old_z := 0.0                   # kamerans trappglidning (V_CalcRefdef)
 var bob := 0.0                      # vyns gungning i enheter (vapnet läser den)
 var _bob_time := 0.0
 
+const FOOTSTEPS := preload("res://footsteps.gd")
+var _step_player: AudioStreamPlayer
+var _step_ms := 0.0                  # flTimeStepSound: ms till nästa steg
+var steps_played := 0                # för självtestet
+
 
 class Trace:
 	var end := Vector3.ZERO
@@ -135,6 +141,10 @@ func _ready() -> void:
 	weapon = preload("res://weapon.gd").new()
 	weapon.player = self
 	camera.add_child(weapon)
+	_step_player = AudioStreamPlayer.new()
+	_step_player.max_polyphony = 3
+	add_child(_step_player)
+	FOOTSTEPS.prepare()
 	reset_state()
 
 
@@ -296,6 +306,7 @@ func _physics_process(dt: float) -> void:
 			velocity.y = 0.0
 		_check_falling()
 
+	_update_steps(dt)
 	if global_position.y < -20.0:     # ramlat ur banan
 		_respawn()
 	_cur_center = _center()
@@ -520,6 +531,30 @@ func _jump(dt: float) -> void:
 		fatigue = JUMP_FATIGUE_MS
 	velocity.y -= GRAVITY * dt * 0.5   # PM_Jump avslutar med PM_FixupGravityVelocity
 	_old_jump = true
+	_play_step(1.0)                    # hoppet hörs
+
+
+## PM_UpdateStepSound: steg när man springer, tyst när man smyger eller duckar
+## (under 150 u/s), se footsteps.gd.
+func _update_steps(dt: float) -> void:
+	_step_ms = maxf(_step_ms - dt * 1000.0, 0.0)
+	if _step_ms > 0.0 or not (on_ground or on_ladder):
+		return
+	var r: Array = FOOTSTEPS.step_rule(velocity.length() / U, on_ladder)
+	if r[1] <= 0.0:
+		return
+	_step_ms = r[0] + (100.0 if ducked and not on_ladder else 0.0)
+	_play_step(r[1], "ladder" if on_ladder else "")
+
+
+func _play_step(vol: float, surface := "") -> void:
+	if surface == "":
+		surface = FOOTSTEPS.surface_at(get_world_3d().direct_space_state, global_position, [get_rid()])
+	_step_player.stream = FOOTSTEPS.stream(surface)
+	_step_player.volume_db = FOOTSTEPS.volume_db(vol)
+	_step_player.pitch_scale = randf_range(0.95, 1.05)
+	_step_player.play()
+	steps_played += 1
 
 
 func _prevent_mega_bhop() -> void:
@@ -530,6 +565,9 @@ func _prevent_mega_bhop() -> void:
 
 
 func _check_falling() -> void:
+	# PM_CheckFalling: en hård landning hörs (PLAYER_FALL_PUNCH_THRESHOLD 350 u/s)
+	if on_ground and fall_velocity >= 350.0:
+		_play_step(1.0 if fall_velocity > SAFE_FALL_SPEED else 0.85)
 	if on_ground and fall_velocity > SAFE_FALL_SPEED:
 		var dmg := (fall_velocity - SAFE_FALL_SPEED) * (100.0 / (FATAL_FALL_SPEED - SAFE_FALL_SPEED)) * FALL_DAMAGE_SCALE
 		take_damage(dmg)
@@ -559,6 +597,8 @@ func take_damage(amount: float, attacker := 0, head := false) -> void:
 
 func _respawn() -> void:
 	var was_dead := dead
+	if pick_spawn.is_valid():
+		pick_spawn.call()
 	global_position = spawn_pos
 	yaw = spawn_yaw
 	pitch = 0.0
