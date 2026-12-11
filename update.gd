@@ -5,6 +5,26 @@ extends CanvasLayer
 
 const VERSION_URL := "https://pub-8419274469414b4a86e97ea758fc9c9b.r2.dev/version.json"
 
+## version.json är signerad med en hemlig nyckel som bara finns hos utgivaren
+## (tools/update_key.gd, tools/sign_update.gd). Spelet godtar bara en
+## uppdatering vars signatur stämmer med den här offentliga nyckeln, så det
+## räcker inte att komma åt R2 för att lura på spelarna en annan fil.
+const UPDATE_PUBLIC_KEY := """-----BEGIN PUBLIC KEY-----
+MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEA18Ko6M7MIlId2h9EQhFy
+3nHwpbIvvo687pfWXS6rthIxMu1//jyq7l/Zy51Ih4QId3Wk4tNtOCoZzSAVNIkm
+4Bau8kNLDhdIG619Q4nW6Rh8xCFS+UE1M0KWVFeEy7nBOvTklITwWd7mqMSrKiuZ
+BNv6o6FLg640W+eL4k09kiBzjKB31lf7OSbAswQKuiCQcDG2qaMINB6g5ZQGcL2g
+BmvBWEkWtWqg2P811XHurQcknhaAJ9M32uZ3BdmThmGhtJpJOkT6tL6jClcc/jal
+/RIMgX5nYp5dCYnZ4nHZxg9y9y8J1UjRn6F96nrjSlG3rsvsDjND7Yp2v1Pm9PKD
+LDYznLxDs5EI+bgqvsiYEnPoEJeJvWph0nYYq4o9988JKqOedEKTjfzrpPSCqmyo
+cYBcBUok4rCUElFWZULgBK0GskQ29Ef0cbl52xp57Tsep/4Y02O9krVfRIy2Kuwj
+X5V5SEy1M3//hdVQpyuPheAVcX2fd8VPZBuVBdpMYGe9Sv3N2ShXj3k9W+XomVzl
+rFQzNp59kblZS5t1qaeMKCzycgES/NjyMKj1qeEAYpWzSWlGUSRKAksIeU/My+uF
+hPNkALFuhuflIZ79UrzqBu8l78mMLH+RIZhcuORL3DYPbxwpOeGLEe59DAglrBdM
+/vYxy/m7bEE+4BPwFDRqyhsCAwEAAQ==
+-----END PUBLIC KEY-----
+"""
+
 const BG := Color("#272727")
 const LIME := Color("#D2E36E")
 const TEXT := Color("#EFEEEA")
@@ -18,6 +38,9 @@ var _buttons: Control
 var _progress: ProgressBar
 var _status: Label
 var _dl: HTTPRequest
+var _version_url := VERSION_URL
+var _sha256 := ""                # zipens kontrollsumma och storlek enligt den
+var _size := 0                   # signerade version.json
 const ZIP_PATH := "user://update.zip"
 
 
@@ -30,11 +53,10 @@ func _ready() -> void:
 	add_child(_http)
 	_http.request_completed.connect(_on_done)
 	# frågeparametern gör att vi inte får en gammal cachad kopia
-	var url := VERSION_URL
 	for a in OS.get_cmdline_user_args():     # för test: --update-url=http://...
 		if a.begins_with("--update-url="):
-			url = a.substr(13)
-	_http.request(url + "?t=%d" % Time.get_unix_time_from_system())
+			_version_url = a.substr(13)
+	_http.request(_version_url + "?t=%d" % Time.get_unix_time_from_system())
 
 
 static func current_version() -> String:
@@ -52,6 +74,37 @@ static func is_newer(remote: String, local: String) -> bool:
 	return false
 
 
+## Det som signeras: allt som styr vad som laddas ner och vad rutan visar.
+## Versionen är med, så att ingen kan döpa om en gammal signerad version.
+static func signed_message(data: Dictionary) -> String:
+	return "counterfish-update\n%s\n%s\n%d\n%s\n%s" % [str(data.get("version", "")),
+		str(data.get("url", "")), int(data.get("size", 0)), str(data.get("sha256", "")),
+		str(data.get("notes", ""))]
+
+
+## Stämmer signaturen i version.json med den offentliga nyckeln?
+static func verify(data: Dictionary, public_key := UPDATE_PUBLIC_KEY) -> bool:
+	for k in ["version", "url", "size", "sha256", "sig"]:
+		if not data.has(k):
+			return false
+	var hex := RegEx.create_from_string("^[0-9a-f]{64}$")
+	if hex.search(str(data["sha256"])) == null:
+		return false
+	var key := CryptoKey.new()
+	if key.load_from_string(public_key, true) != OK:
+		return false
+	var sig := Marshalls.base64_to_raw(str(data["sig"]))
+	if sig.is_empty():
+		return false
+	return Crypto.new().verify(HashingContext.HASH_SHA256, signed_message(data).sha256_buffer(), sig, key)
+
+
+## Zipen måste ligga i samma mapp som version.json, alltså på https i R2.
+static func url_allowed(url: String, version_url: String) -> bool:
+	var base := version_url.substr(0, version_url.rfind("/") + 1)
+	return base.contains("://") and url.begins_with(base) and url.length() > base.length()
+
+
 func _on_done(result: int, code: int, _headers: PackedStringArray, body: PackedByteArray) -> void:
 	if result != HTTPRequest.RESULT_SUCCESS or code != 200:
 		return
@@ -61,7 +114,15 @@ func _on_done(result: int, code: int, _headers: PackedStringArray, body: PackedB
 	var remote := str(data["version"])
 	if not is_newer(remote, current_version()):
 		return
-	_url = str(data.get("url", ""))
+	if not verify(data):
+		print("UPPDATERING: version.json (%s) har ingen giltig signatur, struntar i den" % remote)
+		return
+	_url = str(data["url"])
+	if not url_allowed(_url, _version_url):
+		print("UPPDATERING: %s ligger inte bredvid version.json, struntar i den" % _url)
+		return
+	_sha256 = str(data["sha256"])
+	_size = int(data["size"])
 	_build(remote, str(data.get("notes", "")))
 	show()
 	if menu:
@@ -256,6 +317,16 @@ func _on_downloaded(result: int, code: int, _h: PackedStringArray, _b: PackedByt
 		_fail("Nedladdningen misslyckades (%d)." % code)
 		return
 	_progress.value = 100.0
+	# Samma fil som signerades? Annars installeras ingenting.
+	var f := FileAccess.open(ZIP_PATH, FileAccess.READ)
+	var size := f.get_length() if f else -1
+	if f:
+		f.close()
+	if size != _size or FileAccess.get_sha256(ZIP_PATH) != _sha256:
+		print("UPPDATERING: zipen stämmer inte med signaturen (%d byte), installerar inte" % size)
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(ZIP_PATH))
+		_fail("Den nedladdade filen stämmer inte med signaturen, så inget installerades.", false)
+		return
 	_status.text = "Installerar …"
 	await get_tree().process_frame
 	await get_tree().process_frame
@@ -304,13 +375,17 @@ func _install() -> String:
 	return ""
 
 
-func _fail(msg: String) -> void:
-	# visa felet och låt spelaren ladda ner i webbläsaren i stället
+func _fail(msg: String, browser := true) -> void:
+	# visa felet och låt spelaren ladda ner i webbläsaren i stället, utom när
+	# filen inte stämde med signaturen: då ska den inte laddas ner alls
 	_progress.visible = false
 	_status.text = msg
 	_status.add_theme_color_override("font_color", Color(1.0, 0.45, 0.4))
 	_buttons.visible = true
 	var first := _buttons.get_child(0) as Button
+	if not browser:
+		first.visible = false
+		return
 	first.text = "ÖPPNA I WEBBLÄSAREN"
 	for c in first.pressed.get_connections():
 		first.pressed.disconnect(c.callable)

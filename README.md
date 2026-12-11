@@ -31,6 +31,23 @@ Självtest: `godot --path . -- --selftest`, som ska sluta med `KLART, fel: 0`.
 - Exe: exportera "Windows Desktop" i Godot till `release/`.
 - Webb: `./export_web.sh`. Skriptet exporterar till `release/web` och rättar `index.js` så att det går snabbare i webbläsaren. Exportera inte webbversionen direkt från Godot.
 
+## Släppa en ny version
+
+1. Höj `config/version` i `project.godot` och kör självtestet.
+2. Committa och pusha till main. GitHub bygger serveravbildningen, och servern hämtar den inom fem minuter.
+3. Exportera exe:n till `release/counterfish.exe`, zippa den till `release/counterfish.zip` och kör `./export_web.sh`.
+4. Signera: `godot --headless --path . -s tools/sign_update.gd -- "Vad som är nytt."`. Det skriver `release/version.json`.
+5. Vänta tills servern kör den nya versionen. En ny klient släpps då in: `godot --headless --path . -- --join=wss://game.flashfish.app` skriver `NÄT: med på servern`. En gammal server svarar i stället `rpc node checksum failed` om nätverksanropen har ändrats.
+6. Ladda upp till R2 i bucketen `counterfish` med `npx wrangler r2 object put counterfish/<namn> --file <fil> --remote` (i `release/`): de webbfiler som ändrats under `web/`, sedan `counterfish.zip` och sist `version.json`. Webbfilerna och `version.json` laddas upp med `--cache-control no-cache`.
+
+Nya eller borttagna `@rpc`-funktioner gör att gamla klienter inte kan prata med den nya servern och tvärtom. Därför byts servern först och klienterna laddas upp direkt efter.
+
+### Signerade uppdateringar
+
+Exe:n installerar bara en uppdatering om `version.json` är signerad med den hemliga nyckeln och zipen stämmer med kontrollsumman och storleken i den. Zipen måste dessutom ligga bredvid `version.json`. Den offentliga nyckeln står i `update.gd`.
+
+Den hemliga nyckeln skapades en gång med `tools/update_key.gd` och ligger i `%USERPROFILE%\.counterfish\counterfish_update.key`, utanför projektet. Den får aldrig hamna i git, R2 eller en molnmapp. Spara en säkerhetskopia. Försvinner nyckeln godtar spelet inga fler uppdateringar, och alla får ladda ner nästa version för hand.
+
 ## Spela online
 
 Det finns en server som alla hamnar på. Den tar emot spelarna över WebSocket på TCP-port 27015. I menyn trycker man SPELA ONLINE.

@@ -42,6 +42,7 @@ var players := {}                    # server: id -> {name, team, slot, k, d}
 var roster := {}                     # klient: id -> {name, team, k, d}, vi själva också
 var _send_acc := 0.0
 var _joining := false
+var max_peers := 32                  # server: högst så många samtidiga anslutningar (--max-peers=)
 
 
 func host(port: int) -> Error:
@@ -347,6 +348,12 @@ func _remote_state(id: int, pos: Vector3, yaw: float, pitch: float, ducked: bool
 # --- server ---
 
 func _on_peer_connected(id: int) -> void:
+	# Fler samtidiga anslutningar än max_peers stängs direkt, så att ingen kan
+	# överbelasta servern genom att öppna hur många som helst.
+	if multiplayer.get_peers().size() > max_peers:
+		print("SERVER: full (%d anslutningar), stänger %d" % [max_peers, id])
+		multiplayer.multiplayer_peer.disconnect_peer(id)
+		return
 	print("SERVER: ansluten ", id)
 
 

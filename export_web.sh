@@ -23,4 +23,10 @@ if ! grep -q 'contextAttributes.explicitSwapControl=false' "$OUT/index.js"; then
 	echo "FEL: hittade inte stället att rätta i index.js (ny Godot-version?)" >&2
 	exit 1
 fi
+
+# Förhandsbilden när någon delar länken (og:image i exportinställningarnas
+# html/head_include). Den dolda laddningsbilden index.png är annars Godots
+# logga, och den tar de tjänster som inte läser og:image.
+"$GODOT" --headless --path . -s tools/web_preview.gd -- "$OUT/preview.png"
+cp "$OUT/preview.png" "$OUT/index.png"
 echo "Klart: $OUT"

@@ -15,3 +15,8 @@ worker/node_modules/
 
 # nedladdade originalpaket (Quaternius), används av tools/build_soldier.js
 _src/
+
+# nyckeln som uppdateringarna signeras med ligger utanför projektet
+# (tools/update_key.gd), men skulle den hamna här ska den inte med
+*.key
+*.pem

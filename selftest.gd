@@ -47,6 +47,43 @@ func _jump_once() -> void:
 	p.cmd_jump = false
 
 
+## Uppdateringarnas signatur (update.gd): en rätt signatur går igenom, allt
+## som ändras efteråt stoppas, och zipen måste ligga bredvid version.json.
+func _update_tests() -> void:
+	var upd := preload("res://update.gd")
+	var key := Crypto.new().generate_rsa(2048)
+	var pub := key.save_to_string(true)
+	var data := {"version": "9.9.9", "url": "https://x.r2.dev/counterfish.zip", "size": 1234,
+		"sha256": "ab".repeat(32), "notes": "Nytt."}
+	data["sig"] = Marshalls.raw_to_base64(Crypto.new().sign(HashingContext.HASH_SHA256,
+		upd.signed_message(data).sha256_buffer(), key))
+	_check("uppdatering: rätt signatur (1=ja)", 1.0 if upd.verify(data, pub) else 0.0, 1.0, 1.0)
+	_check("uppdatering: annan nyckel stoppas (0=ja)", 1.0 if upd.verify(data) else 0.0, 0.0, 0.0)
+	var stopped := 0
+	for change in [["version", "9.9.10"], ["url", "https://x.r2.dev/annan.zip"], ["size", 1235],
+			["sha256", "cd".repeat(32)], ["notes", "Ladda ner härifrån i stället."], ["sig", "AAAA"]]:
+		var d: Dictionary = data.duplicate()
+		d[change[0]] = change[1]
+		if not upd.verify(d, pub):
+			stopped += 1
+	_check("uppdatering: ändrat fält stoppas (av 6)", stopped, 6.0, 6.0)
+	var bare: Dictionary = data.duplicate()
+	bare.erase("sig")
+	_check("uppdatering: utan signatur stoppas (0=ja)", 1.0 if upd.verify(bare, pub) else 0.0, 0.0, 0.0)
+	var builtin := CryptoKey.new()
+	_check("uppdatering: inbyggd nyckel läses (1=ja)",
+		1.0 if builtin.load_from_string(upd.UPDATE_PUBLIC_KEY, true) == OK else 0.0, 1.0, 1.0)
+	var v := "https://pub-x.r2.dev/version.json"
+	_check("uppdatering: zip bredvid version.json (1=ja)",
+		1.0 if upd.url_allowed("https://pub-x.r2.dev/counterfish.zip", v) else 0.0, 1.0, 1.0)
+	var refused := 0
+	for u in ["http://pub-x.r2.dev/counterfish.zip", "https://pub-x.r2.dev.evil.com/counterfish.zip",
+			"https://evil.com/counterfish.zip", "https://pub-x.r2.dev/"]:
+		if not upd.url_allowed(u, v):
+			refused += 1
+	_check("uppdatering: andra adresser stoppas (av 4)", refused, 4.0, 4.0)
+
+
 func _run() -> void:
 	if shot_only:
 		await _shots()
@@ -192,6 +229,7 @@ func _run() -> void:
 	_check("efter omladdning: reserv", p.weapon.reserve, 60.0, 60.0)
 
 	await _movement_tests()
+	_update_tests()
 	print("KLART, fel: %d" % fails)
 	get_tree().quit(1 if fails > 0 else 0)
 

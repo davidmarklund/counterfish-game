@@ -1222,6 +1222,8 @@ func _start_server(uargs: PackedStringArray) -> void:
 	for a in uargs:
 		if a.begins_with("--port="):
 			port = int(a.substr(7))
+		elif a.begins_with("--max-peers="):
+			net.max_peers = maxi(1, int(a.substr(12)))
 	if net.host(port) != OK:
 		push_error("Kunde inte öppna port %d" % port)
 		get_tree().quit(1)
