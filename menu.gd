@@ -95,11 +95,6 @@ func _ready() -> void:
 	corner.offset_bottom = 68
 	corner.add_theme_constant_override("separation", 12)
 	corner.alignment = BoxContainer.ALIGNMENT_END
-	# på webben: en ikon som laddar ner exe-versionen (zip-filen)
-	if OS.has_feature("web"):
-		var dl := DownloadIcon.new()
-		dl.pressed.connect(_open_download)
-		corner.add_child(dl)
 	_name_label = Label.new()
 	_name_label.add_theme_font_override("font", bold)
 	_name_label.add_theme_font_size_override("font_size", 14)
@@ -109,6 +104,11 @@ func _ready() -> void:
 	var icon := ProfileIcon.new()
 	icon.pressed.connect(func() -> void: profile_pressed.emit())
 	corner.add_child(icon)
+	# på webben: en ikon som laddar ner exe-versionen (zip-filen)
+	if OS.has_feature("web"):
+		var dl := DownloadIcon.new()
+		dl.pressed.connect(_open_download)
+		corner.add_child(dl)
 	add_child(corner)
 
 
