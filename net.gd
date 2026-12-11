@@ -18,16 +18,17 @@ const SEND_RATE := 30.0              # uppdateringar per sekund från klienten
 # Workern som vet var servern finns (worker/src/index.js). Det finns bara en server.
 const LOOKUP_URL := "https://counterfish.marklund-david.workers.dev/server"
 const REPORT_EVERY := 60.0           # sekunder mellan serverns rapporter till workern
+const ALIVE_EVERY := 20.0            # sekunder mellan serverns livstecken till klienterna
 
 signal connected                     # klient: vi är med på servern
 signal connect_failed(reason: String)
 signal disconnected(reason: String)
 signal player_joined(id: int, pname: String, team: int)
 signal player_left(id: int)
-signal player_state(id: int, pos: Vector3, yaw: float, pitch: float, ducked: bool)
+signal player_state(id: int, pos: Vector3, yaw: float, pitch: float, ducked: bool, kind: int)
 signal server_found(address: String, players: int)
 signal server_missing(reason: String)
-signal hurt(attacker: int, dmg: int, group: String)   # någon träffade oss
+signal hurt(attacker: int, dmg: int, group: String, hp: int)   # någon träffade oss; hp = hälsan enligt servern
 signal score_changed
 signal team_changed(id: int, team: int)   # någon (kanske vi själva) bytte lag
 signal remote_shot(id: int, kind: int)
@@ -53,7 +54,21 @@ func host(port: int) -> Error:
 	print("SERVER: lyssnar på port %d" % port)
 	_port = port
 	_start_reporting()
+	# Livstecken: Cloudflare-tunneln stänger en websocket där inget skickats
+	# på ungefär 100 s. Det händer när man är ensam och spelet står still,
+	# t.ex. när webbfliken ligger i bakgrunden (då kör inte Godot alls). Ett
+	# litet meddelande från servern håller anslutningen vid liv.
+	var alive := Timer.new()
+	alive.wait_time = ALIVE_EVERY
+	alive.autostart = true
+	alive.timeout.connect(func() -> void: _alive.rpc())
+	add_child(alive)
 	return OK
+
+
+@rpc("authority", "call_remote", "unreliable")
+func _alive() -> void:
+	pass
 
 
 # --- servern talar om var den finns ---
@@ -171,14 +186,14 @@ func online() -> bool:
 
 
 ## Klienten anropar detta varje fysiksteg med sitt eget läge.
-func send_state(dt: float, pos: Vector3, yaw: float, pitch: float, ducked: bool) -> void:
+func send_state(dt: float, pos: Vector3, yaw: float, pitch: float, ducked: bool, kind: int) -> void:
 	if not online():
 		return
 	_send_acc += dt
 	if _send_acc < 1.0 / SEND_RATE:
 		return
 	_send_acc = 0.0
-	_state.rpc_id(1, pos, yaw, pitch, ducked)
+	_state.rpc_id(1, pos, yaw, pitch, ducked, kind)
 
 
 ## Vi träffade en annan spelare (dmg är redan räknad med träffzonen).
@@ -187,10 +202,23 @@ func send_hit(victim: int, dmg: int, group: String) -> void:
 		_hit.rpc_id(1, victim, dmg, group)
 
 
-## Vi dog. attacker är 0 om vi dog av fallet.
+## Vi dog. attacker är 0 om vi dog av fallet. Servern räknar hälsan själv
+## och bortser från det här om den redan vet att vi är döda.
 func send_death(attacker: int, head: bool) -> void:
 	if online():
 		_died.rpc_id(1, attacker, head)
+
+
+## Vi tog fallskada (servern håller räkningen på hälsan).
+func send_fall(dmg: float) -> void:
+	if online():
+		_fall.rpc_id(1, int(dmg))
+
+
+## Vi är uppe igen efter en död.
+func send_spawned() -> void:
+	if online():
+		_spawned.rpc_id(1)
 
 
 func send_shot(kind: int) -> void:
@@ -263,9 +291,9 @@ func _left(id: int) -> void:
 
 
 @rpc("authority", "call_remote", "reliable")
-func _hurt(attacker: int, dmg: int, group: String) -> void:
-	print("NÄT: träffad av %d, %d skada (%s)" % [attacker, dmg, group])
-	hurt.emit(attacker, dmg, group)
+func _hurt(attacker: int, dmg: int, group: String, hp: int) -> void:
+	print("NÄT: träffad av %d, %d skada (%s), %d kvar" % [attacker, dmg, group, hp])
+	hurt.emit(attacker, dmg, group, hp)
 
 
 @rpc("authority", "call_remote", "reliable")
@@ -295,8 +323,8 @@ func _remote_shot(id: int, kind: int) -> void:
 
 
 @rpc("authority", "call_remote", "unreliable_ordered")
-func _remote_state(id: int, pos: Vector3, yaw: float, pitch: float, ducked: bool) -> void:
-	player_state.emit(id, pos, yaw, pitch, ducked)
+func _remote_state(id: int, pos: Vector3, yaw: float, pitch: float, ducked: bool, kind: int) -> void:
+	player_state.emit(id, pos, yaw, pitch, ducked, kind)
 
 
 # --- server ---
@@ -329,9 +357,10 @@ func _hello(pname: String) -> void:
 	var others := []
 	for oid in players:
 		others.append([oid, players[oid].name, players[oid].team, players[oid].k, players[oid].d])
-	players[id] = {"name": pname, "team": team, "slot": slot, "k": 0, "d": 0}
+	players[id] = {"name": pname, "team": team, "slot": slot, "k": 0, "d": 0, "hp": 100, "alive": true}
 	print("SERVER: %s gick med i lag %d (id %d)" % [pname, team, id])
 	_welcome.rpc_id(id, team, slot, others)
+	_send_guns(id)
 	for oid in players:
 		if oid != id:
 			_joined.rpc_id(oid, id, pname, team)
@@ -359,12 +388,14 @@ func _change_team() -> void:
 	var team: int = 2 if players[id].team == 1 else 1
 	players[id].team = team
 	players[id].slot = _free_slot(team, id)
+	players[id].hp = 100              # börjar om på andra sidan
+	players[id].alive = true
 	print("SERVER: %s bytte till lag %d" % [players[id].name, team])
 	_team_changed.rpc(id, team, players[id].slot)
 
 
 @rpc("any_peer", "call_remote", "unreliable_ordered")
-func _state(pos: Vector3, yaw: float, pitch: float, ducked: bool) -> void:
+func _state(pos: Vector3, yaw: float, pitch: float, ducked: bool, kind: int) -> void:
 	if not is_server:
 		return
 	var id := multiplayer.get_remote_sender_id()
@@ -372,7 +403,7 @@ func _state(pos: Vector3, yaw: float, pitch: float, ducked: bool) -> void:
 		return
 	for oid in players:
 		if oid != id:
-			_remote_state.rpc_id(oid, id, pos, yaw, pitch, ducked)
+			_remote_state.rpc_id(oid, id, pos, yaw, pitch, ducked, kind)
 
 
 @rpc("any_peer", "call_remote", "reliable")
@@ -384,7 +415,16 @@ func _hit(victim: int, dmg: int, group: String) -> void:
 		return
 	if players[id].team == players[victim].team:
 		return                       # ingen lagskada
-	_hurt.rpc_id(victim, id, clampi(dmg, 0, 500), group)
+	var p: Dictionary = players[victim]
+	if not p.alive:
+		return
+	# Servern räknar hälsan, så att den som blir träffad dör även om dess
+	# klient står still (t.ex. en webbläsarflik i bakgrunden).
+	dmg = clampi(dmg, 0, 500)
+	p.hp = maxi(p.hp - dmg, 0)
+	_hurt.rpc_id(victim, id, dmg, group, p.hp)
+	if p.hp <= 0:
+		_kill(victim, id, group == "head")
 
 
 @rpc("any_peer", "call_remote", "reliable")
@@ -392,8 +432,37 @@ func _died(attacker: int, head: bool) -> void:
 	if not is_server:
 		return
 	var id := multiplayer.get_remote_sender_id()
-	if not players.has(id):
+	if not players.has(id) or not players[id].alive:
+		return                       # redan död enligt servern
+	_kill(id, attacker, head)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _fall(dmg: int) -> void:
+	if not is_server:
 		return
+	var id := multiplayer.get_remote_sender_id()
+	if not players.has(id) or not players[id].alive:
+		return
+	players[id].hp = maxi(players[id].hp - clampi(dmg, 0, 500), 0)
+	if players[id].hp <= 0:
+		_kill(id, 0, false)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _spawned() -> void:
+	if not is_server:
+		return
+	var id := multiplayer.get_remote_sender_id()
+	if players.has(id):
+		players[id].hp = 100
+		players[id].alive = true
+
+
+## Någon dog (på servern): räkna dödsfall och frags och berätta för alla.
+func _kill(id: int, attacker: int, head: bool) -> void:
+	players[id].alive = false
+	players[id].hp = 0
 	players[id].d += 1
 	_score.rpc(id, players[id].k, players[id].d)
 	if attacker != id and players.has(attacker) and players[attacker].team != players[id].team:
@@ -412,3 +481,149 @@ func _shot(kind: int) -> void:
 	for oid in players:
 		if oid != id:
 			_remote_shot.rpc_id(oid, id, kind)
+
+
+# --- vapen på marken (servern bestämmer vilka som finns) ---
+# Servern håller listan. En klient som kastar ett vapen säger till servern,
+# som ger det ett nummer och berättar för alla. Varje klient låter det falla
+# med sin egen fysik, och den som kastade säger sedan var det landade. Den som
+# går över ett vapen frågar servern; den som hinner först får det.
+
+signal gun_added(id: int, kind: int, pos: Vector3, rot: Quaternion, vel: Vector3, thrower: int)
+signal gun_moved(id: int, pos: Vector3, rot: Quaternion)
+signal gun_removed(id: int)
+signal gun_given(kind: int, clip: int, reserve: int)
+
+const SPOT_RESPAWN := 20.0           # sekunder innan banans vapen läggs ut igen
+const MAX_THROWN := 24               # fler kastade vapen än så: det äldsta försvinner
+
+var guns := {}                       # server: id -> {kind, clip, reserve, pos, rot, spot}
+var gun_spots: Array = []            # server: [plats, vridning, sort, magasin, reserv]
+var _gun_id := 0
+var _spot_empty := {}                # server: platsens nummer -> tid då den blev tom
+var _gun_clock := 0.0
+
+
+## Server: lägg ut banans vapen och börja hålla koll på tomma platser.
+func start_guns(spots: Array) -> void:
+	gun_spots = spots
+	for i in spots.size():
+		_spawn_spot(i)
+	var t := Timer.new()
+	t.wait_time = 1.0
+	t.autostart = true
+	t.timeout.connect(_check_spots)
+	add_child(t)
+
+
+func _spawn_spot(i: int) -> void:
+	var s: Array = gun_spots[i]
+	_add_gun(s[2], s[3], s[4], s[0], s[1], Vector3.ZERO, i, 0)
+	_spot_empty.erase(i)
+
+
+func _check_spots() -> void:
+	_gun_clock += 1.0
+	var taken := {}
+	for g in guns.values():
+		taken[g.spot] = true
+	for i in gun_spots.size():
+		if taken.has(i):
+			continue
+		if not _spot_empty.has(i):
+			_spot_empty[i] = _gun_clock
+		elif _gun_clock - _spot_empty[i] >= SPOT_RESPAWN:
+			_spawn_spot(i)
+
+
+func _add_gun(kind: int, clip: int, reserve: int, pos: Vector3, rot: Quaternion, vel: Vector3, spot: int, thrower: int) -> void:
+	_gun_id += 1
+	guns[_gun_id] = {"kind": kind, "clip": clip, "reserve": reserve, "pos": pos, "rot": rot, "spot": spot}
+	_gun_add.rpc(_gun_id, kind, pos, rot, vel, thrower)
+	var thrown := guns.keys().filter(func(k: int) -> bool: return guns[k].spot < 0)
+	if thrown.size() > MAX_THROWN:
+		_remove_gun(thrown.min())
+
+
+func _remove_gun(id: int) -> void:
+	guns.erase(id)
+	_gun_del.rpc(id)
+
+
+## Server: en ny spelare får se alla vapen som ligger ute.
+func _send_guns(to: int) -> void:
+	for id in guns:
+		var g: Dictionary = guns[id]
+		_gun_add.rpc_id(to, id, g.kind, g.pos, g.rot, Vector3.ZERO, 0)
+
+
+## Klient: vi släppte ett vapen (G, eller när vi dog).
+func drop_gun(kind: int, clip: int, reserve: int, pos: Vector3, rot: Quaternion, vel: Vector3) -> void:
+	if online():
+		_gun_drop.rpc_id(1, kind, clip, reserve, pos, rot, vel)
+
+
+## Klient: vårt kastade vapen har landat här.
+func gun_landed(id: int, pos: Vector3, rot: Quaternion) -> void:
+	if online():
+		_gun_rest.rpc_id(1, id, pos, rot)
+
+
+## Klient: vi vill ta upp vapnet.
+func take_gun(id: int) -> void:
+	if online():
+		_gun_take.rpc_id(1, id)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _gun_add(id: int, kind: int, pos: Vector3, rot: Quaternion, vel: Vector3, thrower: int) -> void:
+	gun_added.emit(id, kind, pos, rot, vel, thrower)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _gun_move(id: int, pos: Vector3, rot: Quaternion) -> void:
+	gun_moved.emit(id, pos, rot)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _gun_del(id: int) -> void:
+	gun_removed.emit(id)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _gun_give(kind: int, clip: int, reserve: int) -> void:
+	gun_given.emit(kind, clip, reserve)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _gun_drop(kind: int, clip: int, reserve: int, pos: Vector3, rot: Quaternion, vel: Vector3) -> void:
+	if not is_server:
+		return
+	var id := multiplayer.get_remote_sender_id()
+	if not players.has(id) or kind < 1 or kind > 5 or kind == 3:
+		return
+	_add_gun(kind, clampi(clip, 0, 100), clampi(reserve, 0, 200), pos, rot, vel.limit_length(20.0), -1, id)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _gun_rest(id: int, pos: Vector3, rot: Quaternion) -> void:
+	if not is_server or not guns.has(id):
+		return
+	var from := multiplayer.get_remote_sender_id()
+	guns[id].pos = pos
+	guns[id].rot = rot
+	for oid in players:
+		if oid != from:
+			_gun_move.rpc_id(oid, id, pos, rot)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _gun_take(id: int) -> void:
+	if not is_server:
+		return
+	var from := multiplayer.get_remote_sender_id()
+	if not players.has(from) or not guns.has(id):
+		return
+	var g: Dictionary = guns[id]
+	_remove_gun(id)
+	_gun_give.rpc_id(from, g.kind, g.clip, g.reserve)

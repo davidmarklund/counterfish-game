@@ -24,6 +24,9 @@ uniform float bare_head = 0.0;       // 1 = ingen luva, huvudet är hud
 uniform float bare_arms = 0.0;       // 1 = inga ärmar, armarna är hud
 uniform float puff_vest = 0.03;
 uniform vec3 flash : source_color = vec3(0.0);
+// 1 = ögonen: bara texturen, inga plagg. Samma shader som kroppen så att
+// webbläsaren inte behöver bygga en till (det tar flera sekunder i Chrome).
+uniform float eyes = 0.0;
 
 varying vec4 zone;
 
@@ -54,8 +57,8 @@ vec3 camo_color(vec2 uv) {
 varying vec3 extra;                  // väst, remmar, bara armar
 
 void vertex() {
-	zone = COLOR;
-	extra = vec3(UV2.x * vest, max(UV2.y, 0.0) * straps, max(-UV2.y, 0.0) * bare_arms);
+	zone = COLOR * (1.0 - eyes);
+	extra = vec3(UV2.x * vest, max(UV2.y, 0.0) * straps, max(-UV2.y, 0.0) * bare_arms) * (1.0 - eyes);
 	float puff = zone.r * puff_pants + zone.g * 0.008 * (1.0 - extra.z) + zone.b * 0.008
 		+ max(extra.x * puff_vest, extra.y * 0.012);
 	VERTEX += NORMAL * puff;
@@ -73,7 +76,7 @@ void fragment() {
 	c = mix(c, c_straps, extra.y);
 	ALBEDO = c;
 	NORMAL_MAP = texture(tex_normal, UV).rgb;
-	NORMAL_MAP_DEPTH = s;
-	ROUGHNESS = mix(0.9, 0.6, s);
+	NORMAL_MAP_DEPTH = s * (1.0 - eyes);
+	ROUGHNESS = mix(mix(0.9, 0.6, s), 0.35, eyes);
 	EMISSION = flash;
 }

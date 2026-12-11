@@ -36,17 +36,21 @@ var team := 1
 var hitboxes := true                 # false: bara utseende (t.ex. en död kropp)
 var target: Object                   # får take_hit() när en träffzon träffas
 var gun: Node3D                      # sitter i högra handen
+var gun_kind := 0                    # vapnet som visas (0: lagets gevär)
+var _shown_gun := -1
 
 var skeleton: Skeleton3D
 var anim: AnimationPlayer
 var tree: AnimationTree
 var _model: Node3D
 var _body_mat: ShaderMaterial
+var _eye_mat: ShaderMaterial
 var _gear_mats: Array = []
 var _attach := {}
 var _twist: Node
 var _leg := 0.0                      # hur mycket benen är vridna från blicken
 var _air := 0.0
+var _anim_acc := randf() * 0.05      # tid sedan skelettet räknades om (spritt mellan figurer)
 
 
 func _ready() -> void:
@@ -103,6 +107,20 @@ func _dress() -> void:
 	_body_mat.set_shader_parameter("bare_head", t)
 	_body_mat.set_shader_parameter("bare_arms", t)
 	body.material_override = _body_mat
+	# ögonen: samma shader som kroppen, med ögontexturen
+	for n in skeleton.get_children():
+		var mi := n as MeshInstance3D
+		if mi == null or mi == body or mi.mesh == null:
+			continue
+		var em := mi.mesh.surface_get_material(0) as BaseMaterial3D
+		if em == null:
+			continue
+		_eye_mat = ShaderMaterial.new()
+		_eye_mat.shader = SHADER
+		_eye_mat.set_shader_parameter("tex_body", em.albedo_texture)
+		_eye_mat.set_shader_parameter("tex_normal", src.normal_texture)
+		_eye_mat.set_shader_parameter("eyes", 1.0)
+		mi.material_override = _eye_mat
 
 
 ## En nod som följer benet. Det som läggs i den anges i modellens viloläge
@@ -119,6 +137,9 @@ func _bone(bone: String) -> BoneAttachment3D:
 func _place(bone: String, node: Node3D, at: Transform3D) -> void:
 	var rest := skeleton.get_bone_global_rest(skeleton.find_bone(bone))
 	node.transform = rest.affine_inverse() * at
+	# småsakerna kastar ingen skugga: det sparar ritanrop på webben
+	if node is GeometryInstance3D:
+		(node as GeometryInstance3D).cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	_bone(bone).add_child(node)
 
 
@@ -217,13 +238,28 @@ func _build_gun() -> void:
 	gun = Node3D.new()
 	# pipan längs handen (som i T-posen pekar ut åt -X), lite framför handflatan
 	_place("hand_r", gun, Transform3D(Basis(Vector3.UP, PI / 2), Vector3(-0.8, 1.44, -0.04)))
-	var mi := MeshInstance3D.new()
-	var bm := BoxMesh.new()
-	bm.size = Vector3(0.05, 0.08, 0.55)
-	mi.mesh = bm
-	mi.position = Vector3(0, 0.02, -0.18)
-	mi.material_override = _mat(Color(0.08, 0.08, 0.09), 0.5)
-	gun.add_child(mi)
+	set_gun(gun_kind if gun_kind != 0 else (4 if team == 2 else 1))
+
+
+## Vapnet i handen (weapon.gd:s nummer: 1 AK, 2 Glock, 3 kniv, 4 M4A1, 5 USP).
+## Modellen ligger med pipan framåt (-z) och greppet i handen.
+func set_gun(kind: int) -> void:
+	if kind == _shown_gun or gun == null:
+		return
+	_shown_gun = kind
+	gun_kind = kind
+	for c in gun.get_children():
+		if c.has_meta("model"):
+			c.queue_free()
+	var g := preload("res://weapon_models.gd").gun(kind)
+	var size: Vector3 = g.get_meta("size")
+	g.rotation.y = PI / 2
+	# greppet sitter ungefär en tredjedel in från bakänden på gevären,
+	# längst bak på pistolerna och kniven
+	var grip := 0.2 if kind in [1, 4] else 0.3
+	g.position = Vector3(0, size.y * 0.25, -size.x * grip)
+	g.set_meta("model", true)
+	gun.add_child(g)
 
 
 func _hitbox(bone: String, group: String, size: Vector3, pos: Vector3) -> void:
@@ -303,6 +339,39 @@ func _build_tree() -> void:
 	tree.set("parameters/upper/blend_amount", 1.0)
 	tree.set("parameters/rate/scale", 1.0)
 	tree.active = true
+	# Träd, spelare och skelett stegas för hand i _process (se där).
+	tree.callback_mode_process = AnimationMixer.ANIMATION_CALLBACK_MODE_PROCESS_MANUAL
+	anim.callback_mode_process = AnimationMixer.ANIMATION_CALLBACK_MODE_PROCESS_MANUAL
+	skeleton.modifier_callback_mode_process = Skeleton3D.MODIFIER_CALLBACK_MODE_PROCESS_MANUAL
+
+
+## På webben kostar varje omräkning av en skinnad kropp mycket (Chrome
+## emulerar Godots transform feedback). Figurer långt bort eller utanför
+## bilden räknas därför om mer sällan. Läget (positionen) följer ändå med
+## varje bild; det är bara poserna som uppdateras glesare.
+func _process(dt: float) -> void:
+	_anim_acc += dt
+	if _anim_acc < _anim_interval():
+		return
+	if tree.active:
+		tree.advance(_anim_acc)
+	else:
+		anim.advance(_anim_acc)
+	skeleton.advance(_anim_acc)
+	_anim_acc = 0.0
+
+
+func _anim_interval() -> float:
+	if not OS.has_feature("web"):
+		return 0.0
+	var cam := get_viewport().get_camera_3d()
+	if cam == null:
+		return 0.0
+	var at := global_position + Vector3(0, 1.0, 0)
+	if not cam.is_position_in_frustum(at):
+		return 0.25
+	var d := cam.global_position.distance_to(at)
+	return 0.0 if d < 8.0 else (1.0 / 30.0 if d < 20.0 else 1.0 / 15.0)
 
 
 func _clip(name: String) -> AnimationNodeAnimation:
@@ -359,6 +428,8 @@ func fire() -> void:
 
 func set_flash(c: Color) -> void:
 	_body_mat.set_shader_parameter("flash", Vector3(c.r, c.g, c.b))
+	if _eye_mat:
+		_eye_mat.set_shader_parameter("flash", Vector3(c.r, c.g, c.b))
 	for m in _gear_mats:
 		m.emission = c
 
@@ -369,6 +440,12 @@ func die() -> void:
 	_twist.yaw = 0.0
 	_twist.pitch = 0.0
 	anim.play("Death01")
+
+
+## Upp igen efter die() (övningsbotarna)
+func revive() -> void:
+	anim.stop()
+	tree.active = true
 
 
 ## Träffzonerna på eller av (av när figuren inte syns)

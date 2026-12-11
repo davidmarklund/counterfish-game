@@ -85,6 +85,7 @@ func died() -> void:
 	var corpse = preload("res://soldier.gd").new()
 	corpse.team = team
 	corpse.hitboxes = false
+	corpse.gun_kind = _body.gun_kind
 	corpse.add_to_group("corpse")
 	get_parent().add_child(corpse)
 	corpse.global_transform = _body.global_transform
@@ -115,10 +116,11 @@ func _popup(text: String, at: Vector3, head: bool) -> void:
 	tw.chain().tween_callback(l.queue_free)
 
 
-func push_state(pos: Vector3, yaw: float, pitch: float, ducked: bool) -> void:
+func push_state(pos: Vector3, yaw: float, pitch: float, ducked: bool, kind: int) -> void:
 	var now := Time.get_ticks_msec() / 1000.0
 	if now < _hidden_until:          # lägen från före döden kan komma sent
 		return
+	_body.set_gun(kind)              # vapnet den andra har framme
 	_snaps.append([now, pos, yaw, pitch, ducked])
 	while _snaps.size() > 30:
 		_snaps.pop_front()

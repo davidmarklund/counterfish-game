@@ -12,3 +12,22 @@ node tools/build_soldier.js "<Base Characters/Godot - UE>" "<Unreal-Godot/UAL1_S
 ```
 
 PNG-filerna här bredvid packar Godot ut ur glb-filen när den importeras.
+
+## Vapen (models/weapons/)
+
+Ur Quaternius "Ultimate Gun Pack" (https://quaternius.itch.io/50-lowpoly-guns),
+licens CC0 1.0. Filerna är kopierade oförändrade och har bytt namn:
+
+| fil | original |
+|---|---|
+| ak47.fbx | AssaultRifle_2.fbx |
+| m4a1.fbx | AssaultRifle2_1.fbx |
+| glock.fbx | Pistol_5.fbx |
+| usp.fbx | Pistol_6.fbx |
+| silencer_m4.fbx | Silencer_1.fbx |
+| silencer_usp.fbx | Silencer_3.fbx |
+| knife.fbx | Bayonet.fbx |
+
+weapon_models.gd skalar dem till verklig längd och byter deras material
+(vertexfärger) mot vanliga material med samma färger, så att webbversionen
+inte behöver bygga en egen shader för dem.

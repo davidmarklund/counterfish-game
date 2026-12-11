@@ -120,7 +120,7 @@ var deploy_left := 0.0
 var drop_left := 0.0
 var _drop_held := false
 var _slot_held := 0
-var _mag: MeshInstance3D
+var _mag: Node3D
 var _mag_rest := Vector3.ZERO
 
 ## Ett gevär i handen eller i ryggen (det som släpps och plockas upp)
@@ -443,19 +443,41 @@ func equip(new_clip: int, new_reserve: int, animate := true) -> void:
 	give(AK, new_clip, new_reserve, true, animate)
 
 
-func reset_loadout(team := 1) -> void:
-	# Ny start med lagets vapen, alla fulla: T får AK, Glock och kniv,
-	# CT M4A1, USP och kniv. Ljuddämparna är av.
+func reset_loadout(team := 1, with_rifle := false) -> void:
+	# Ny start med lagets vapen, alla fulla: T får Glock och kniv, CT USP och
+	# kniv, som i CS. Geväret (AK eller M4A1) plockas upp från marken; med
+	# with_rifle har man det redan (självtestet och testbanan).
+	# Ljuddämparna är av.
 	var rifle := M4 if team == 2 else AK
 	var pistol := USP if team == 2 else GLOCK
 	_default_kinds = [rifle, pistol]
+	set_team_look(team)
 	owned = {AK: false, GLOCK: false, KNIFE: true, M4: false, USP: false}
 	owned[pistol] = true
 	silenced = {M4: false, USP: false}
 	_store = {pistol: {"clip": DEFS[pistol].clip, "reserve": DEFS[pistol].reserve,
 		"accuracy": base_accuracy(pistol), "shots": 0}}
 	_last_slot = pistol
-	give(rifle, DEFS[rifle].clip, DEFS[rifle].reserve)
+	if with_rifle:
+		give(rifle, DEFS[rifle].clip, DEFS[rifle].reserve)
+	else:
+		_last_slot = KNIFE
+		slot = KNIFE           # så att switch_to läser in pistolens ammo
+		switch_to(pistol, false)
+
+
+## Vi dog: det bästa vapnet (geväret, annars pistolen) faller till marken,
+## som i CS. Ger {kind, clip, reserve}, eller tomt om man bara hade kniven.
+func take_best() -> Dictionary:
+	for k: int in [kind_in_slot(1), kind_in_slot(2)]:
+		if not owned[k]:
+			continue
+		var c := clip if slot == k else int(_store.get(k, {}).get("clip", 0))
+		var r := reserve if slot == k else int(_store.get(k, {}).get("reserve", 0))
+		owned[k] = false
+		_store.erase(k)
+		return {"kind": k, "clip": c, "reserve": r}
+	return {}
 
 
 func _show_slot(kind: int) -> void:
@@ -768,16 +790,20 @@ func _process(dt: float) -> void:
 		_mag.visible = true
 	if slot == KNIFE and _knife_anim > 0.0:
 		var t := 1.0 - _knife_anim
+		# Kniven hålls upprätt, så bladet fälls framåt i båda attackerna.
 		if _knife_stab:
-			# stick: dra tillbaka och stöt rakt fram
-			var j := sin(t * PI)
-			off += Vector3(-0.02, 0.01, -0.12) * j - Vector3(0, 0, -0.03) * sin(minf(t * 3.0, 1.0) * PI)
-			rot += Vector3(-10.0, 10.0, 0.0) * j
+			# stick: lite tillbaka och upp, sedan bladet framåt och en stöt
+			# in mot mitten, och tillbaka
+			var pull := sin(clampf(t / 0.3, 0.0, 1.0) * PI)
+			var th := sin(clampf((t - 0.12) / 0.88, 0.0, 1.0) * PI)
+			off += Vector3(0.0, 0.015, 0.035) * pull + Vector3(-0.015, -0.01, -0.07) * th
+			rot += Vector3(12.0 * pull - 78.0 * th, 4.0 * th, 0.0)
 		else:
-			# hugg: svep från höger till vänster
+			# hugg: bladet fälls framåt och sveper från höger till vänster
 			var j := sin(t * PI)
-			off += Vector3(-0.09 * t + 0.03, 0.02 * j, -0.05 * j)
-			rot += Vector3(-8.0 * j, 70.0 * t - 25.0, -40.0 * j)
+			var s := smoothstep(0.0, 1.0, t)
+			off += Vector3(0.03 - 0.09 * s, 0.02 * j, -0.035 * j)
+			rot += Vector3(-50.0 * j, 35.0 * s - 10.0, -25.0 + 85.0 * s)
 	if _sil_left > 0.0:
 		# ljuddämparen skruvas: vapnet vrids in mot mitten och tillbaka
 		var j := sin((1.0 - _sil_left / _sil_total) * PI)
@@ -807,6 +833,8 @@ func _process(dt: float) -> void:
 		deg_to_rad(rot.x + bob_rot.x),
 		deg_to_rad(rot.y + bob_rot.y),
 		deg_to_rad(rot.z + bob_rot.z))
+	if _vm.has_meta("arms"):
+		_vm.get_meta("arms").update()
 	if _flash_left > 0.0:
 		_flash_left -= dt
 		if _flash_left <= 0.0:
@@ -872,32 +900,9 @@ func _build_viewmodels() -> void:
 	metal.albedo_color = Color(0.07, 0.07, 0.08)
 	metal.metallic = 0.85
 	metal.roughness = 0.42
-	var wood := StandardMaterial3D.new()
-	wood.albedo_color = Color(0.42, 0.21, 0.08)
-	wood.roughness = 0.55
 
-	_box(Vector3(0.045, 0.07, 0.27), Vector3(0, 0, 0), metal)                 # låda
-	_box(Vector3(0.05, 0.055, 0.2), Vector3(0, -0.006, -0.235), wood)         # handskydd
-	_box(Vector3(0.03, 0.025, 0.21), Vector3(0, 0.042, -0.235), metal)        # gasrör
-	_box(Vector3(0.012, 0.06, 0.014), Vector3(0, 0.03, -0.52), metal)         # korn
-	_box(Vector3(0.03, 0.022, 0.03), Vector3(0, 0.046, -0.07), metal)         # sikte
-	_mag = _box(Vector3(0.034, 0.2, 0.066), Vector3(0, -0.125, -0.085), metal, 16.0) # magasin
-	_mag.set_meta("rest", _mag.position)
-	_box(Vector3(0.034, 0.1, 0.045), Vector3(0, -0.08, 0.095), wood, -18.0)   # pistolgrepp
-	_box(Vector3(0.04, 0.085, 0.25), Vector3(0, -0.028, 0.255), wood, -6.0)   # kolv
-
-	var barrel := MeshInstance3D.new()
-	var cyl := CylinderMesh.new()
-	cyl.top_radius = 0.011
-	cyl.bottom_radius = 0.011
-	cyl.height = 0.42
-	cyl.radial_segments = 12
-	barrel.mesh = cyl
-	barrel.material_override = metal
-	barrel.rotation.x = deg_to_rad(90)
-	barrel.position = Vector3(0, 0.005, -0.34)
-	barrel.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	_vm.add_child(barrel)
+	_vm_model(AK, 0.38, -0.6, 0.06)
+	_mag = _vm.get_meta("mag")
 
 	_flash = MeshInstance3D.new()
 	var qm := QuadMesh.new()
@@ -933,9 +938,9 @@ func _build_viewmodels() -> void:
 	_flash_light.visible = false
 	add_child(_flash_light)
 	_vm.set_meta("rest", _vm_rest)
-	_vm.set_meta("mag", _mag)
 	_vm.set_meta("muzzle", _flash.position)
 	_vms[AK] = _vm
+	_hands(Vector3(0, -0.08, 0.095), Vector3(0, -0.006, -0.235), -18.0)
 	_build_glock(metal)
 	_build_knife(metal)
 	_build_m4(metal)
@@ -954,20 +959,101 @@ func _new_vm(rest: Vector3) -> void:
 func _build_glock(metal: StandardMaterial3D) -> void:
 	# Glock: mörk slide, ram och grepp i plast, magasin i greppet.
 	_new_vm(Vector3(0.07, -0.072, -0.19))
-	var poly := StandardMaterial3D.new()
-	poly.albedo_color = Color(0.11, 0.11, 0.11)
-	poly.roughness = 0.75
-	_box(Vector3(0.034, 0.034, 0.19), Vector3(0, 0.02, -0.06), metal)       # slide
-	_box(Vector3(0.03, 0.024, 0.17), Vector3(0, -0.007, -0.05), poly)       # ram
-	_box(Vector3(0.031, 0.115, 0.046), Vector3(0, -0.07, 0.02), poly, -14.0) # grepp
-	_box(Vector3(0.006, 0.022, 0.034), Vector3(0, -0.03, -0.035), poly)     # varbygel
-	_box(Vector3(0.008, 0.01, 0.008), Vector3(0, 0.042, -0.148), metal)     # korn
-	_box(Vector3(0.026, 0.01, 0.008), Vector3(0, 0.042, 0.028), metal)      # sikte
-	var mag := _box(Vector3(0.025, 0.1, 0.034), Vector3(0, -0.085, 0.024), metal, -14.0)
-	mag.set_meta("rest", mag.position)
-	_vm.set_meta("mag", mag)
+	_vm_model(GLOCK, 0.045, -0.155, 0.047)
 	_vm.set_meta("muzzle", Vector3(0, 0.02, -0.2))
 	_vms[GLOCK] = _vm
+	_pistol_hands(Vector3(0, -0.04, 0.005), -14.0)
+
+
+# --- vapenmodellerna i förstapersonsvyn ---
+const WM := preload("res://weapon_models.gd")
+
+
+## Modellen med pipan framåt (-z) mellan z_back och z_front och överkanten
+## på top (vapnets koordinater, samma yta som de gamla blockvapnen).
+func _vm_model(kind: int, z_back: float, z_front: float, top: float) -> void:
+	var g := WM.fitted(WM.FILES[kind], z_back - z_front)
+	g.rotation.y = PI / 2
+	var size: Vector3 = g.get_meta("size")
+	g.position = Vector3(0, top - size.y * 0.5, (z_back + z_front) * 0.5)
+	_vm.add_child(g)
+	# Omladdningen flyttar ett magasin. Modellen är i ett stycke, så här
+	# är magasinet tomt och syns inte.
+	var mag := MeshInstance3D.new()
+	_vm.add_child(mag)
+	mag.set_meta("rest", mag.position)
+	_vm.set_meta("mag", mag)
+
+
+func _vm_silencer(kind: int, center: Vector3, length: float) -> void:
+	var sil := WM.fitted(WM.SILENCERS[kind], length)
+	sil.rotation.y = PI / 2
+	sil.position = center
+	sil.visible = false
+	_vm.add_child(sil)
+	_vm.set_meta("silencer", sil)
+
+
+# --- händerna i förstapersonsvyn ---
+# Figurmodellens underarmar och händer (fp_arms.gd), i lagets kläder. Varje
+# vapen har egna armar som sträcks ut till dess grepp.
+const FP_ARMS := preload("res://fp_arms.gd")
+
+
+func set_team_look(team: int) -> void:
+	FP_ARMS.set_team(team)
+
+
+func _new_arms() -> Node3D:
+	var arms := FP_ARMS.new()
+	_vm.set_meta("arms", arms)
+	_vm.add_child(arms)
+	var rest: Vector3 = _vm.get_meta("rest") if _vm.has_meta("rest") else _vm.position
+	arms.setup(-rest / _vm.scale.x, _vm.scale.x)
+	return arms
+
+
+## Höger hand runt greppet (handflatan mot greppets högra sida)
+func _right_hand(grip: Vector3, _tilt: float) -> Node3D:
+	var arms := _new_arms()
+	arms.grip("r", grip, Vector3(-0.25, 0.0, -1.0), Vector3(-1.0, 0.0, -0.25), Vector3(0.6, -1.0, 0.3))
+	return arms
+
+
+## Gevärsgreppen: [förskjutning, fingrar, handflata, armbåge, böjning]
+const RIFLE_R := [Vector3(0.015, 0.01, 0.0), Vector3(-0.1, -0.45, -1.0), Vector3(-1.0, 0.0, 0.0), Vector3(0.6, -1.0, 0.3), 1.2]
+const RIFLE_L := [Vector3(0, -0.018, -0.03), Vector3(0.6, 0.1, -0.8), Vector3(0, 1, 0), Vector3(-0.5, -1.0, 0.2), 1.0]
+
+
+## Gevär: höger hand på greppet, vänster under handskyddet
+func _hands(grip: Vector3, fore: Vector3, _tilt: float) -> void:
+	var arms := _new_arms()
+	arms.grip("r", grip + RIFLE_R[0], RIFLE_R[1], RIFLE_R[2], RIFLE_R[3], RIFLE_R[4])
+	arms.grip("l", fore + RIFLE_L[0], RIFLE_L[1], RIFLE_L[2], RIFLE_L[3], RIFLE_L[4])
+
+
+## Pistol: grip = greppets mitt. Höger handflata mot greppets högra sida med
+## fingrarna runt framsidan, vänster hand runt de högra fingrarna.
+func _pistol_hands(grip: Vector3, _tilt: float) -> void:
+	var arms := _new_arms()
+	arms.grip("r", grip + Vector3(0.02, 0.0, 0.01), Vector3(-0.1, -0.3, -1.0), Vector3(-1.0, 0.0, 0.0), Vector3(0.6, -1.0, 0.3), 1.3)
+	arms.grip("l", grip + Vector3(-0.024, -0.01, 0.015), Vector3(0.25, -0.3, -1.0), Vector3(1.0, 0.0, 0.1), Vector3(-0.6, -1.0, 0.3), 1.45)
+
+
+## Kniven hålls upprätt i näven: handtaget lodrätt i handen, bladet uppåt
+## och lite framåt. grip = handtagets mitt.
+const KNIFE_TILT := 70.0
+func _knife_hand(grip: Vector3) -> void:
+	# modellen ligger längs -z med bladet framåt: tippa upp den runt handtaget
+	var g: Node3D = _vm.get_child(0)
+	var size: Vector3 = g.get_meta("size")
+	g.basis = Basis(Vector3.RIGHT, deg_to_rad(KNIFE_TILT)) * Basis(Vector3.UP, PI / 2)
+	# handtaget är bakersta tredjedelen: dess mitt ligger 1/3 bakom modellens mitt
+	g.position = grip + g.basis * Vector3(size.x / 3.0, 0, 0)
+	var arms := _new_arms()
+	var up := Basis(Vector3.RIGHT, deg_to_rad(KNIFE_TILT - 90.0))
+	arms.grip("r", grip + Vector3(0.018, 0.0, 0.012), up * Vector3(-0.15, 0.0, -1.0), Vector3(-1.0, 0.0, 0.0), Vector3(0.6, -1.0, 0.3), 1.45, Vector2(-0.5, 0.6))
+	arms.hide_arm("l")
 
 
 ## En cylinder längs pipan (z), t.ex. pipa och ljuddämpare
@@ -991,65 +1077,29 @@ func _build_m4(metal: StandardMaterial3D) -> void:
 	# M4A1: svart låda med bärhandtag, rundat handskydd, rakt magasin,
 	# kolv i plast och en lång ljuddämpare som kan skruvas på pipan.
 	_new_vm(Vector3(0.085, -0.088, -0.2))
-	var poly := StandardMaterial3D.new()
-	poly.albedo_color = Color(0.1, 0.1, 0.1)
-	poly.roughness = 0.7
-	_box(Vector3(0.045, 0.07, 0.26), Vector3(0, 0, 0), metal)                # låda
-	_box(Vector3(0.02, 0.03, 0.15), Vector3(0, 0.055, -0.02), metal)         # bärhandtag
-	_box(Vector3(0.008, 0.02, 0.15), Vector3(0, 0.038, -0.02), metal)
-	_cyl(0.03, 0.2, Vector3(0, -0.004, -0.23), poly)                          # handskydd
-	_box(Vector3(0.012, 0.065, 0.014), Vector3(0, 0.04, -0.35), metal)       # korn
-	_cyl(0.01, 0.2, Vector3(0, 0.0, -0.43), metal)                            # pipa
-	_cyl(0.014, 0.05, Vector3(0, 0.0, -0.55), metal)                          # flamdämpare
-	var mag := _box(Vector3(0.032, 0.17, 0.06), Vector3(0, -0.115, -0.07), metal, 8.0)
-	mag.set_meta("rest", mag.position)
-	_box(Vector3(0.034, 0.1, 0.045), Vector3(0, -0.08, 0.09), poly, -18.0)   # pistolgrepp
-	_box(Vector3(0.04, 0.075, 0.22), Vector3(0, -0.02, 0.25), poly)          # kolv
-	var sil := _cyl(0.024, 0.27, Vector3(0, 0.0, -0.7), metal)
-	sil.visible = false
-	_vm.set_meta("silencer", sil)
-	_vm.set_meta("mag", mag)
+	_vm_model(M4, 0.36, -0.575, 0.075)
+	_vm_silencer(M4, Vector3(0, 0.0, -0.7), 0.27)
 	_vm.set_meta("muzzle", Vector3(0, 0.0, -0.62))
 	_vms[M4] = _vm
+	_hands(Vector3(0, -0.08, 0.09), Vector3(0, -0.004, -0.23), -18.0)
 
 
 func _build_usp(metal: StandardMaterial3D) -> void:
 	# USP: längre och kantigare än Glocken, ljuddämpare på pipan.
 	_new_vm(Vector3(0.07, -0.072, -0.19))
-	var poly := StandardMaterial3D.new()
-	poly.albedo_color = Color(0.13, 0.13, 0.13)
-	poly.roughness = 0.7
-	_box(Vector3(0.034, 0.038, 0.2), Vector3(0, 0.021, -0.065), metal)      # slide
-	_box(Vector3(0.03, 0.026, 0.18), Vector3(0, -0.008, -0.055), poly)      # ram
-	_box(Vector3(0.032, 0.12, 0.048), Vector3(0, -0.072, 0.02), poly, -12.0) # grepp
-	_box(Vector3(0.006, 0.022, 0.036), Vector3(0, -0.032, -0.038), poly)    # varbygel
-	_box(Vector3(0.008, 0.01, 0.008), Vector3(0, 0.045, -0.158), metal)     # korn
-	_box(Vector3(0.026, 0.01, 0.008), Vector3(0, 0.045, 0.028), metal)      # sikte
-	var mag := _box(Vector3(0.025, 0.1, 0.034), Vector3(0, -0.087, 0.024), metal, -12.0)
-	mag.set_meta("rest", mag.position)
-	var sil := _cyl(0.017, 0.17, Vector3(0, 0.021, -0.25), metal)
-	sil.visible = false
-	_vm.set_meta("silencer", sil)
-	_vm.set_meta("mag", mag)
+	_vm_model(USP, 0.045, -0.165, 0.05)
+	_vm_silencer(USP, Vector3(0, 0.021, -0.25), 0.17)
 	_vm.set_meta("muzzle", Vector3(0, 0.02, -0.2))
 	_vms[USP] = _vm
+	_pistol_hands(Vector3(0, -0.04, 0.005), -12.0)
 
 
 func _build_knife(metal: StandardMaterial3D) -> void:
 	# Kniv: svart handtag, liten parerstång och ett ljust blad framåt.
 	_new_vm(Vector3(0.1, -0.1, -0.2))
-	var steel := StandardMaterial3D.new()
-	steel.albedo_color = Color(0.72, 0.74, 0.78)
-	steel.metallic = 0.9
-	steel.roughness = 0.25
-	var grip := StandardMaterial3D.new()
-	grip.albedo_color = Color(0.06, 0.06, 0.06)
-	grip.roughness = 0.8
-	_box(Vector3(0.028, 0.034, 0.12), Vector3(0, -0.02, 0.05), grip)        # handtag
-	_box(Vector3(0.05, 0.014, 0.014), Vector3(0, -0.018, -0.016), metal)    # parerstång
-	_box(Vector3(0.007, 0.038, 0.17), Vector3(0, -0.012, -0.11), steel)     # blad
-	_box(Vector3(0.007, 0.02, 0.04), Vector3(0, -0.02, -0.205), steel, 25.0) # spets
+	_vm_model(KNIFE, 0.11, -0.225, 0.01)
 	_vms[KNIFE] = _vm
+	_knife_hand(Vector3(0, -0.035, 0.02))
 
 
 func _make_wave(length: float, kind: int) -> AudioStreamWAV:

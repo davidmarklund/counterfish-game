@@ -373,7 +373,7 @@ func _movement_tests() -> void:
 	_check("duckad minus stående (grader)", kicks[1] - kicks[0], -3.0, -0.4)
 
 	# 19. CT:s vapen: M4A1 och USP, ljuddämparen och skadan mot 1.6
-	w.reset_loadout(2)
+	w.reset_loadout(2, true)
 	await _ticks(80)             # vapnet tas fram (0,75 s)
 	_check("CT: M4A1 i handen (4)", w.slot, 4.0, 4.0)
 	_check("CT: USP på plats 2 (5)", w.kind_in_slot(2), 5.0, 5.0)
@@ -422,7 +422,7 @@ func _movement_tests() -> void:
 	# 34 * 0,79^(315/500) = 29 -> 116
 	_check("USP: huvudskott 8 m", tg.total_damage, 115.0, 117.0)
 	pt2.patrol = saved2
-	w.reset_loadout(1)
+	w.reset_loadout(1, true)
 	await _ticks(80)
 
 

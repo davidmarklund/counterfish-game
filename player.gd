@@ -64,6 +64,8 @@ var spawn_yaw := -60.0
 var last_damage := 0.0
 
 signal died(attacker: int, head: bool)   # attacker 0 = fallet
+signal fell(amount: float)               # fallskada (online räknar servern hälsan)
+signal respawned                         # uppe igen efter en död
 
 # Tillstånd som i pmove
 var on_ground := false
@@ -531,6 +533,7 @@ func _check_falling() -> void:
 	if on_ground and fall_velocity > SAFE_FALL_SPEED:
 		var dmg := (fall_velocity - SAFE_FALL_SPEED) * (100.0 / (FATAL_FALL_SPEED - SAFE_FALL_SPEED)) * FALL_DAMAGE_SCALE
 		take_damage(dmg)
+		fell.emit(dmg)
 	if on_ground:
 		fall_velocity = 0.0
 
@@ -555,10 +558,13 @@ func take_damage(amount: float, attacker := 0, head := false) -> void:
 
 
 func _respawn() -> void:
+	var was_dead := dead
 	global_position = spawn_pos
 	yaw = spawn_yaw
 	pitch = 0.0
 	reset_state()
+	if was_dead:
+		respawned.emit()
 
 
 func _spline(v: float) -> float:

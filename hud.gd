@@ -177,7 +177,7 @@ func _weapon_slots(vs: Vector2, s: float, py: float) -> void:
 		var label := "%d  %s" % [n, String(w.DEFS[k].name).to_upper()]
 		var col := SB_LIME if w.slot == k else (Color(SB_DIM, 0.9) if w.owned[k] else Color(SB_DIM, 0.3))
 		_sb_text(_f_spaced, label, Vector2(x, y), fs, col, 2)
-		x -= _f_spaced.get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, int(fs)).x + 22.0 * s
+		x -= _f_spaced.get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, maxi(1, int(fs))).x + 22.0 * s
 
 
 func _sb_fonts() -> void:
@@ -208,9 +208,9 @@ func _sb_box(r: Rect2, fill: Color, border: Color, radius: float, width := 1) ->
 
 func _sb_text(font: Font, text: String, pos: Vector2, size: float, col: Color, align := 0) -> void:
 	# align: 0 vänster, 1 mitten, 2 höger
-	var w := font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, int(size)).x
+	var w := font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, maxi(1, int(size))).x
 	var x := pos.x - (w * 0.5 if align == 1 else (w if align == 2 else 0.0))
-	_c.draw_string(font, Vector2(x, pos.y), text, HORIZONTAL_ALIGNMENT_LEFT, -1, int(size), col)
+	_c.draw_string(font, Vector2(x, pos.y), text, HORIZONTAL_ALIGNMENT_LEFT, -1, maxi(1, int(size)), col)
 
 
 func _scoreboard(vs: Vector2, s: float) -> void:

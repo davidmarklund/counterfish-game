@@ -102,13 +102,21 @@ func _ready() -> void:
 	net.player_state.connect(_on_remote_state)
 	net.score_changed.connect(_on_score_changed)
 	net.team_changed.connect(_on_team_changed)
-	net.hurt.connect(func(attacker: int, dmg: int, group: String) -> void:
-		player.take_damage(dmg, attacker, group == "head"))
+	net.hurt.connect(_on_hurt)
+	player.fell.connect(func(dmg: float) -> void:
+		net.send_fall(dmg))
+	player.respawned.connect(func() -> void:
+		net.send_spawned())
 	net.remote_shot.connect(func(id: int, kind: int) -> void:
 		if remotes.has(id):
 			remotes[id].shoot(kind))
 	player.died.connect(func(attacker: int, head: bool) -> void:
+		_drop_on_death()
 		net.send_death(attacker, head))
+	net.gun_added.connect(_on_net_gun_added)
+	net.gun_moved.connect(_on_net_gun_moved)
+	net.gun_removed.connect(_on_net_gun_removed)
+	net.gun_given.connect(_on_net_gun_given)
 	player.weapon.fired.connect(func(kind: int) -> void:
 		net.send_shot(kind))
 	_load_settings()
@@ -188,6 +196,9 @@ func _warm_shaders() -> void:
 		_build_spray()
 		_spray.visible = false
 	mats[_spray_mat] = true
+	# vapenmodellernas material (alla vapen finns inte ute när förvärmningen körs)
+	for m in preload("res://weapon_models.gd").all_materials():
+		mats[m] = true
 	# Ett material per bildruta, så att sidan hinner uppdateras mellan varje.
 	# Kameran ser bara ett eget lager under tiden; annars ritas hela banan
 	# och alla dess material byggs i en och samma bildruta.
@@ -300,13 +311,29 @@ func _go_to_map(aim: bool) -> void:
 	player.yaw = player.spawn_yaw
 	player.pitch = 0.0
 	player.reset_state()
-	# Ny start: vapnen ligger på sina platser igen och man har ett fullt AK.
+	# Ny start: vapnen ligger på sina platser igen och man har lagets vapen.
+	# Online skickar servern vapnen på marken; geväret plockas upp där.
+	var team: int = net.my_team if net.online() else 1
+	if net.online():
+		_clear_ground_guns()
+	else:
+		_reset_map_guns(team)
+	player.weapon.reset_loadout(team, not net.online())
+
+
+func _clear_ground_guns() -> void:
 	for g: Dictionary in ground_guns:
 		g.node.queue_free()
 	ground_guns.clear()
+
+
+## Utan server (testbanan, självtestet): banans vapen läggs ut på nytt och
+## det som kastats tas bort. T ser AK, CT M4A1.
+func _reset_map_guns(team: int) -> void:
+	_clear_ground_guns()
+	var kind: int = player.weapon.M4 if team == 2 else player.weapon.AK
 	for s: Array in map_gun_spots:
-		_spawn_map_gun(s[0], s[1])
-	player.weapon.reset_loadout(net.my_team if net.online() else 1)
+		_spawn_map_gun(s[0], s[1], kind)
 
 
 func _physics_process(dt: float) -> void:
@@ -315,7 +342,7 @@ func _physics_process(dt: float) -> void:
 	# död: inga lägen skickas, så att figuren hos de andra är borta tills
 	# man börjat om
 	if net.online() and not menu.visible and not player.dead:
-		net.send_state(dt, player.global_position, player.yaw, player.pitch, player.ducked)
+		net.send_state(dt, player.global_position, player.yaw, player.pitch, player.ducked, player.weapon.slot)
 	if _bot:
 		player.cmd_forward = 1.0
 		player.yaw += 1.2
@@ -333,8 +360,10 @@ func _physics_process(dt: float) -> void:
 	# Gå över ett vapen som ligger still för att plocka upp det. Som i CS går
 	# det bara när man inte redan har ett sådant (gevär eller pistol), och ett
 	# kastat vapen måste ha landat.
+	if net.online():
+		_report_landed_guns()
 	var w = player.weapon
-	if w.drop_left > 0.0:
+	if w.drop_left > 0.0 or player.dead:
 		return
 	for g: Dictionary in ground_guns:
 		var n: Node3D = g.node
@@ -343,6 +372,12 @@ func _physics_process(dt: float) -> void:
 			continue
 		var d: Vector3 = player.global_position - n.global_position
 		if Vector2(d.x, d.z).length() < 0.9 and absf(d.y) < 1.1:
+			if g.has("id"):
+				# online: fråga servern, den som hinner först får vapnet
+				if _time_now() > _take_asked_at + 0.5:
+					_take_asked_at = _time_now()
+					net.take_gun(g.id)
+				return
 			ground_guns.erase(g)
 			n.queue_free()
 			w.give(g.kind, g.clip, g.reserve)
@@ -350,6 +385,24 @@ func _physics_process(dt: float) -> void:
 
 
 func _on_gun_dropped(xform: Transform3D, vel: Vector3, clip: int, reserve: int, kind: int) -> void:
+	if net.online():
+		# servern lägger ut det hos alla, oss själva också
+		net.drop_gun(kind, clip, reserve, xform.origin, xform.basis.get_rotation_quaternion(), vel)
+		return
+	var rb := _thrown_body(kind, xform, vel)
+	# kan plockas upp först när det har landat, och tidigast efter 0,6 s
+	ground_guns.append({"node": rb, "clip": clip, "reserve": reserve, "kind": kind,
+		"ready_at": player.weapon._time + 0.6})
+	# högst 12 kastade vapen ligger kvar
+	var thrown := ground_guns.filter(func(g: Dictionary) -> bool: return g.node is RigidBody3D)
+	if thrown.size() > 12:
+		thrown[0].node.queue_free()
+		ground_guns.erase(thrown[0])
+
+
+## Ett vapen i luften: faller och studsar. Modellen ligger längs x inuti,
+## så kroppens -z är pipans riktning.
+func _thrown_body(kind: int, xform: Transform3D, vel: Vector3) -> RigidBody3D:
 	var rb := RigidBody3D.new()
 	rb.collision_layer = 2        # som hylsorna: varken spelaren eller kulor krockar
 	rb.collision_mask = 1
@@ -368,21 +421,91 @@ func _on_gun_dropped(xform: Transform3D, vel: Vector3, clip: int, reserve: int, 
 	shape.position = Vector3(0, 0, 0)
 	shape.rotation.y = deg_to_rad(90)   # geväret ligger längs x; pipan framåt (-z)
 	rb.add_child(shape)
-	var vis := _gun_model() if rifle else _glock_model()
+	var vis := _ground_model(kind)
 	vis.rotation.y = deg_to_rad(90)
 	rb.add_child(vis)
 	add_child(rb)
 	rb.global_transform = xform
 	rb.linear_velocity = vel
 	rb.angular_velocity = Vector3.UP * randf_range(-1.0, 1.0)
-	# kan plockas upp först när det har landat, och tidigast efter 0,6 s
-	ground_guns.append({"node": rb, "clip": clip, "reserve": reserve, "kind": kind,
-		"ready_at": player.weapon._time + 0.6})
-	# högst 12 kastade vapen ligger kvar
-	var thrown := ground_guns.filter(func(g: Dictionary) -> bool: return g.node is RigidBody3D)
-	if thrown.size() > 12:
-		thrown[0].node.queue_free()
-		ground_guns.erase(thrown[0])
+	return rb
+
+
+# --- vapen på marken online (servern håller listan, se net.gd) ---
+var _take_asked_at := -10.0
+
+
+func _on_net_gun_added(id: int, kind: int, pos: Vector3, rot: Quaternion, vel: Vector3, thrower: int) -> void:
+	var xform := Transform3D(Basis(rot), pos)
+	var g := {"id": id, "kind": kind, "mine": thrower == net.my_id() and thrower != 0}
+	if vel == Vector3.ZERO and thrower == 0:
+		# ligger redan still: ingen fysik
+		var root := Node3D.new()
+		var vis := _ground_model(kind)
+		vis.rotation.y = deg_to_rad(90)
+		root.add_child(vis)
+		add_child(root)
+		root.global_transform = xform
+		g.node = root
+	else:
+		g.node = _thrown_body(kind, xform, vel)
+		g.ready_at = player.weapon._time + 0.6
+		g.thrown_at = _time_now()
+	ground_guns.append(g)
+
+
+func _on_net_gun_moved(id: int, pos: Vector3, rot: Quaternion) -> void:
+	for g: Dictionary in ground_guns:
+		if g.get("id", -1) == id:
+			var n: Node3D = g.node
+			if n is RigidBody3D:
+				n.freeze = true
+			n.global_transform = Transform3D(Basis(rot), pos)
+			return
+
+
+func _on_net_gun_removed(id: int) -> void:
+	for g: Dictionary in ground_guns:
+		if g.get("id", -1) == id:
+			g.node.queue_free()
+			ground_guns.erase(g)
+			return
+
+
+func _on_net_gun_given(kind: int, clip: int, reserve: int) -> void:
+	var w = player.weapon
+	if player.dead or w.has_slot_for(kind):
+		# hann ta något annat under tiden: lägg tillbaka det vid fötterna
+		var at: Vector3 = player.global_position + Vector3(0, 0.3, 0)
+		net.drop_gun(kind, clip, reserve, at, Quaternion.IDENTITY, Vector3.ZERO)
+		return
+	w.give(kind, clip, reserve)
+
+
+## Vårt kastade vapen har landat: berätta var, så att alla ser det på samma
+## ställe (allas fysik blir inte exakt likadan).
+func _report_landed_guns() -> void:
+	for g: Dictionary in ground_guns:
+		if not g.get("mine", false) or g.get("landed", false):
+			continue
+		var n: Node3D = g.node
+		if n is RigidBody3D and (n.sleeping or (_time_now() - g.get("thrown_at", 0.0) > 1.0 \
+				and n.linear_velocity.length() < 0.05)):
+			g.landed = true
+			net.gun_landed(g.id, n.global_position, n.global_basis.get_rotation_quaternion())
+
+
+## Vi dog online: geväret (annars pistolen) faller till marken, som i CS.
+func _drop_on_death() -> void:
+	if not net.online():
+		return
+	var best: Dictionary = player.weapon.take_best()
+	if best.is_empty():
+		return
+	var fwd: Vector3 = Vector3(-sin(deg_to_rad(player.yaw)), 0, -cos(deg_to_rad(player.yaw)))
+	var at: Vector3 = player.global_position + Vector3(0, 0.6, 0) + fwd * 0.3
+	net.drop_gun(best.kind, best.clip, best.reserve, at,
+		Basis.looking_at(fwd).get_rotation_quaternion(), fwd * 1.5 + Vector3(0, 1.0, 0))
 
 
 func _unhandled_input(event: InputEvent) -> void:
@@ -593,29 +716,6 @@ func _bake_static() -> void:
 	_baked = true
 
 
-# Små modeller av flera block (vapen på marken) blir en mesh med en yta per
-# material. Byggs en gång och delas av alla exemplar.
-var _parts_cache := {}
-
-
-func _parts_mesh(key: String, parts: Array) -> ArrayMesh:
-	if _parts_cache.has(key):
-		return _parts_cache[key]
-	var by_mat := {}
-	for p in parts:
-		if not by_mat.has(p[2]):
-			by_mat[p[2]] = SurfaceTool.new()
-		var bm := BoxMesh.new()
-		bm.size = p[0]
-		by_mat[p[2]].append_from(bm, 0, Transform3D(Basis(), p[1]))
-	var mesh := ArrayMesh.new()
-	for mat in by_mat:
-		by_mat[mat].commit(mesh)
-		mesh.surface_set_material(mesh.get_surface_count() - 1, mat)
-	_parts_cache[key] = mesh
-	return mesh
-
-
 func _crate(pos_xz: Vector2, units: float, mat: Material) -> void:
 	var h := units * U
 	var b := _box(Vector3(pos_xz.x, h * 0.5, pos_xz.y), Vector3(h, h, h) if units >= 40.0 else Vector3(1.0, h, 1.0), mat, 0.0, "wood")
@@ -756,9 +856,8 @@ func _build_aim_map() -> void:
 				_aim_crate(base + Vector3(0, c[4] * U, 0), Vector2(c[2], c[3]) * 0.94, c[4], green, "metal")
 			else:
 				_aim_crate(base, Vector2(c[2], c[3]), c[4], wood)
-		# vapen på marken framför startsidan
-		for x: float in [-8.8, -6.2, -3.5, -0.75, 2.0, 4.67, 7.33]:
-			_ak_prop(m.call(x, 0.0, 8.75), 70.0 if s > 0.0 else 250.0)
+
+	map_gun_spots = aim_gun_spots()
 
 	# tavlor på lag 2:s sida att öva på
 	aim_targets.append(_spawn_target(o + Vector3(4.0, 0, -4.2), 0.0))
@@ -772,37 +871,35 @@ func _aim_crate(bottom: Vector3, size: Vector2, units: float, mat: Material, sur
 	_box(bottom + Vector3(0, h * 0.5, 0), Vector3(size.x, h, size.y), mat, 0.0, surface)
 
 
-func _ak_prop(pos: Vector3, yaw_deg: float) -> void:
-	# Ett AK som ligger på banan från start. Läggs ut på nytt vid varje start.
-	map_gun_spots.append([pos, yaw_deg])
+## Vapnen på marken framför startsidorna: [plats, vridning i grader]. T:s
+## sida (+z, där T börjar) får AK, CT:s sida M4A1. Servern använder samma
+## lista för att lägga ut vapnen online.
+static func aim_gun_spots() -> Array:
+	var out := []
+	for s: float in [1.0, -1.0]:
+		for x: float in [-8.8, -6.2, -3.5, -0.75, 2.0, 4.67, 7.33]:
+			out.append([AIM + Vector3(x * s, 0.0, 8.75 * s), 70.0 if s > 0.0 else 250.0])
+	return out
 
 
-func _spawn_map_gun(pos: Vector3, yaw_deg: float) -> void:
-	var root := _gun_model()
+func _spawn_map_gun(pos: Vector3, yaw_deg: float, kind: int) -> void:
+	var root := _ground_model(kind)
 	root.position = pos + Vector3(0, 0.03, 0)
 	root.rotation.y = deg_to_rad(yaw_deg)
 	add_child(root)
-	ground_guns.append({"node": root, "clip": 30, "reserve": 90, "kind": 1})
+	var d: Dictionary = player.weapon.DEFS[kind]
+	ground_guns.append({"node": root, "clip": d.clip, "reserve": d.reserve, "kind": kind})
 
 
-func _gun_model() -> Node3D:
-	# Enkelt AK i världen, längs x-axeln med pipan åt +x.
+## Vapnet som det ser ut på marken, längs x-axeln med pipan åt +x.
+func _ground_model(kind: int) -> Node3D:
+	# Modellen (weapon_models.gd) liggande på sidan.
 	var root := Node3D.new()
-	var metal := StandardMaterial3D.new()
-	metal.albedo_color = Color(0.07, 0.07, 0.08)
-	metal.metallic = 0.85
-	metal.roughness = 0.42
-	var wood := StandardMaterial3D.new()
-	wood.albedo_color = Color(0.42, 0.21, 0.08)
-	wood.roughness = 0.55
-	var mi := MeshInstance3D.new()
-	mi.mesh = _parts_mesh("ak", [
-		[Vector3(0.5, 0.05, 0.05), Vector3(0.05, 0, 0), metal],     # låda och pipa
-		[Vector3(0.22, 0.045, 0.06), Vector3(-0.32, -0.005, 0), wood], # kolv
-		[Vector3(0.18, 0.05, 0.055), Vector3(0.18, 0, 0), wood],     # handskydd
-		[Vector3(0.07, 0.03, 0.16), Vector3(-0.02, -0.01, 0.09), metal], # magasin (liggande)
-	])
-	root.add_child(mi)
+	var g := preload("res://weapon_models.gd").gun(kind, true)
+	g.rotation.x = PI / 2
+	var size: Vector3 = g.get_meta("size")
+	g.position.y = size.z * 0.5
+	root.add_child(g)
 	return root
 
 
@@ -986,6 +1083,17 @@ func _start_server(uargs: PackedStringArray) -> void:
 	if net.host(port) != OK:
 		push_error("Kunde inte öppna port %d" % port)
 		get_tree().quit(1)
+		return
+	# banans vapen: AK på T:s sida, M4A1 på CT:s. Modellen ligger längs x
+	# i en nod som vrids 90 grader (som ett kastat vapen), därav - PI/2.
+	var w := preload("res://weapon.gd")
+	var spots := []
+	for s: Array in aim_gun_spots():
+		var kind: int = w.AK if s[0].z > AIM.z else w.M4
+		var d: Dictionary = w.DEFS[kind]
+		spots.append([s[0] + Vector3(0, 0.03, 0), Quaternion(Vector3.UP, deg_to_rad(s[1]) - PI / 2.0),
+			kind, d.clip, d.reserve])
+	net.start_guns(spots)
 
 
 ## SPELA ONLINE: fråga workern var servern finns och anslut dit.
@@ -1101,6 +1209,20 @@ func _on_remote_joined(id: int, pname: String, team: int) -> void:
 	add_child(r)
 	remotes[id] = r
 	_deaths[id] = int(net.roster.get(id, {}).get("d", 0))
+	_update_bots()
+
+
+## Vi blev träffade. Servern räknar hälsan: vi tar skadan (för knycken och
+## dödsfallet) och följer sedan serverns siffra, så att vi dör när den säger det.
+func _on_hurt(attacker: int, dmg: int, group: String, hp: int) -> void:
+	var head := group == "head"
+	player.take_damage(dmg, attacker, head)
+	if player.dead:
+		return
+	if hp <= 0:
+		player.take_damage(player.health, attacker, head)
+	else:
+		player.health = hp
 
 
 ## Någon annans dödsfall ökade: den spelaren dog och lämnar en kropp efter sig.
@@ -1116,11 +1238,12 @@ func _on_remote_left(id: int) -> void:
 	if remotes.has(id):
 		remotes[id].queue_free()
 		remotes.erase(id)
+	_update_bots()
 
 
-func _on_remote_state(id: int, pos: Vector3, yaw: float, pitch: float, ducked: bool) -> void:
+func _on_remote_state(id: int, pos: Vector3, yaw: float, pitch: float, ducked: bool, kind: int) -> void:
 	if remotes.has(id):
-		remotes[id].push_state(pos, yaw, pitch, ducked)
+		remotes[id].push_state(pos, yaw, pitch, ducked, kind)
 
 
 func _clear_remotes() -> void:
@@ -1129,6 +1252,15 @@ func _clear_remotes() -> void:
 	remotes.clear()
 	_deaths.clear()
 	get_tree().call_group("corpse", "queue_free")
+	_update_bots()
+
+
+## Övningsbotarna syns bara när man är ensam på banan. Så fort någon
+## annan spelare är inne försvinner de (och kommer tillbaka när den går).
+func _update_bots() -> void:
+	var on := remotes.is_empty()
+	for t in aim_targets:
+		t.set_active(on)
 
 
 # --- profilen (ikonen på startskärmen) ---
@@ -1157,21 +1289,6 @@ func _apply_profile() -> void:
 	hud.player_name = player_name
 	hud.cross_color = profile.CROSSHAIRS[crosshair][1]
 	menu.set_player_name(player_name)
-
-
-func _glock_model() -> Node3D:
-	# Glock i världen, längs x-axeln med pipan åt +x.
-	var root := Node3D.new()
-	var dark := StandardMaterial3D.new()
-	dark.albedo_color = Color(0.09, 0.09, 0.1)
-	dark.roughness = 0.6
-	var mi := MeshInstance3D.new()
-	mi.mesh = _parts_mesh("glock", [
-		[Vector3(0.19, 0.034, 0.03), Vector3(0.02, 0.012, 0), dark],    # slide och ram
-		[Vector3(0.05, 0.03, 0.1), Vector3(-0.05, -0.002, 0.05), dark], # greppet (liggande)
-	])
-	root.add_child(mi)
-	return root
 
 
 # --- webbläsaren ---
