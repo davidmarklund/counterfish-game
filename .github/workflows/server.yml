@@ -1,12 +1,24 @@
 # Bygger spelservern som en Docker-avbildning vid varje push till main och
 # lägger den på ghcr.io/davidmarklund/counterfish-server:latest. Servrar som
-# kör docker-compose.yml hämtar den nya versionen inom fem minuter.
+# kör docker-compose.yml hämtar den nya versionen inom fem minuter och startar
+# då om.
+#
+# En push som bara ändrar filer som servern inte använder bygger ingenting, så
+# att servern inte startas om i onödan. Servern kör projektet direkt (inte en
+# export), workern läggs ut för sig med wrangler och finns inte i avbildningen,
+# och exportinställningarna och export_web.sh gäller bara exe:n och webben.
+# Bygget kan alltid startas för hand under Actions (workflow_dispatch).
 
 name: Server
 
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "worker/**"
+      - "**.md"
+      - "export_presets.cfg"
+      - "export_web.sh"
   workflow_dispatch:
 
 permissions:

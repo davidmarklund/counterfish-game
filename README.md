@@ -2,7 +2,7 @@
 
 FPS i Godot 4 som efterliknar rörelserna och vapnen i Counter-Strike 1.6. Allt (banor, vapen, ljud, menyer) byggs i kod. Det finns inga bilder eller modeller från andra spel.
 
-Spelet finns som exe för Windows och som webbversion. Båda laddas upp till Cloudflare R2. Exe:n uppdaterar sig själv när det finns en ny version.
+Spelet finns som exe för Windows och som webbversion. Webbversionen spelas på https://counterfish.app/. Båda laddas upp till Cloudflare R2. Exe:n uppdaterar sig själv när det finns en ny version.
 
 ## Köra projektet
 
@@ -42,6 +42,14 @@ Självtest: `godot --path . -- --selftest`, som ska sluta med `KLART, fel: 0`.
 
 Nya eller borttagna `@rpc`-funktioner gör att gamla klienter inte kan prata med den nya servern och tvärtom. Därför byts servern först och klienterna laddas upp direkt efter.
 
+### Webbadressen
+
+Workern `counterfish` (mappen `worker/`) visar webbversionen på https://counterfish.app/ och läser filerna direkt ur R2, så det som laddas upp syns där med en gång. `/` är `web/index.html`, `/counterfish.zip` och `/version.json` ligger i bucketens rot och allt annat i `web/`. www.counterfish.app och http skickas vidare till https://counterfish.app/. Ändras workern läggs den ut med `npx wrangler deploy` i `worker/`.
+
+Workern sitter på routes för `counterfish.app/*` och `www.counterfish.app/*`. De gamla DNS-posterna för de två namnen finns kvar men används inte, eftersom workern svarar själv. De måste dock vara proxade (orange moln) i Cloudflare för att trafiken ska nå workern. MX-posten för e-post rörs inte.
+
+Exe:n och nedladdningsrutan hämtar fortfarande `version.json` och zipen från R2-adressen `pub-….r2.dev`, eftersom exe-filer som redan finns ute frågar där och zipen måste ligga bredvid `version.json`. Bucketen har därför en CORS-regel som låter https://counterfish.app läsa filerna (`npx wrangler r2 bucket cors list counterfish`).
+
 ### Signerade uppdateringar
 
 Exe:n installerar bara en uppdatering om `version.json` är signerad med den hemliga nyckeln och zipen stämmer med kontrollsumman och storleken i den. Zipen måste dessutom ligga bredvid `version.json`. Den offentliga nyckeln står i `update.gd`.
@@ -52,7 +60,7 @@ Den hemliga nyckeln skapades en gång med `tools/update_key.gd` och ligger i `%U
 
 Det finns en server som alla hamnar på. Den tar emot spelarna över WebSocket på TCP-port 27015. I menyn trycker man SPELA ONLINE.
 
-Servern talar en gång i minuten om för Cloudflare-workern `counterfish` (mappen `worker/`) var den finns, och spelet frågar workern. Under knappen står om servern är igång och hur många som spelar. Servern behöver miljövariabeln `COUNTERFISH_KEY`, samma nyckel som workerns hemlighet `SERVER_KEY`. Workern sparar IP-adressen som servern hör av sig från. Står servern bakom en tunnel eller domän sätts adressen i stället med `COUNTERFISH_ADDRESS=wss://...`.
+Servern talar en gång i minuten om för Cloudflare-workern `counterfish` (mappen `worker/`) var den finns, och spelet frågar workern på `counterfish.marklund-david.workers.dev/server`. Under knappen står om servern är igång och hur många som spelar. Servern behöver miljövariabeln `COUNTERFISH_KEY`, samma nyckel som workerns hemlighet `SERVER_KEY`. Workern sparar IP-adressen som servern hör av sig från. Står servern bakom en tunnel eller domän sätts adressen i stället med `COUNTERFISH_ADDRESS=wss://...`.
 
 För test går det fortfarande att ansluta direkt med `--join=adress` (på webben `?join=adress`).
 
@@ -60,7 +68,7 @@ Exe-spelare kan ansluta direkt till en IP-adress. Webbversionen ligger på https
 
 ### Servern med Docker
 
-Varje push till `main` bygger en ny serverversion på GitHub. Den läggs på `ghcr.io/davidmarklund/counterfish-server` för både vanliga datorer och ARM.
+Varje push till `main` bygger en ny serverversion på GitHub. Den läggs på `ghcr.io/davidmarklund/counterfish-server` för både vanliga datorer och ARM. En push som bara ändrar `worker/`, `.md`-filer, `export_presets.cfg` eller `export_web.sh` bygger ingenting (`paths-ignore` i `.github/workflows/server.yml`), så servern startas inte om i onödan. Bygget kan också startas för hand under Actions på GitHub.
 
 På servern, i en mapp med `docker-compose.yml` från det här repot och en fil `server.env` med raden `COUNTERFISH_KEY=...`:
 

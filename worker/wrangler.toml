@@ -1,9 +1,19 @@
-# Workern counterfish: talar om för spelet var spelservern finns (src/index.js).
+# Workern counterfish (src/index.js): visar webbversionen på https://counterfish.app/ och talar om för
+# spelet var spelservern finns.
 # Läggs ut med:  npx wrangler deploy   (i den här mappen)
 name = "counterfish"
 main = "src/index.js"
 compatibility_date = "2026-11-01"
+# counterfish.marklund-david.workers.dev/server finns kvar, spelet frågar där.
 workers_dev = true
+
+# Workern svarar på allt under counterfish.app och www.counterfish.app (www skickas vidare till
+# counterfish.app). Det är routes och inte custom domains, eftersom zonen redan har DNS-poster för båda
+# namnen. De måste vara orange-molnade (proxied) i Cloudflare, annars når trafiken aldrig workern.
+routes = [
+  { pattern = "counterfish.app/*", zone_name = "counterfish.app" },
+  { pattern = "www.counterfish.app/*", zone_name = "counterfish.app" },
+]
 
 # Nyckeln som servern skickar med läggs in som hemlighet, aldrig här:
 #   npx wrangler secret put SERVER_KEY
@@ -16,3 +26,8 @@ enabled = true
 [[kv_namespaces]]
 binding = "SERVER"
 id = "173cea6878ac4b8996e6aadfdd62368d"
+
+# Spelfilerna: web/ (webbversionen), counterfish.zip och version.json. Samma hink som laddas upp till.
+[[r2_buckets]]
+binding = "FILES"
+bucket_name = "counterfish"
