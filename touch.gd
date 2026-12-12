@@ -90,7 +90,7 @@ func _input(event: InputEvent) -> void:
 			_release(event.index)
 		get_viewport().set_input_as_handled()
 	elif event is InputEventScreenDrag:
-		_drag(event.index, event.position, event.relative)
+		_drag(event.index, event.position)
 		get_viewport().set_input_as_handled()
 
 
@@ -152,10 +152,15 @@ func _press(i: int, p: Vector2) -> void:
 		_fingers[i] = {"role": "look", "pos": p}
 
 
-func _drag(i: int, p: Vector2, rel: Vector2) -> void:
+## event.relative går inte att lita på i webbläsaren: Godot jämför fingret med platsen som senast
+## låg på samma plats i webbläsarens lista över fingrar som rört sig, och när två fingrar rör sig
+## om vartannat (skjuta och titta, gå och titta) är det det andra fingret. Då blev det ett hopp på
+## hundratals pixlar. Därför räknas förflyttningen här från fingrets egen förra plats.
+func _drag(i: int, p: Vector2) -> void:
 	if not _fingers.has(i):
 		return
 	var f: Dictionary = _fingers[i]
+	var rel: Vector2 = p - f.pos
 	f.pos = p
 	match f.role:
 		"stick":
