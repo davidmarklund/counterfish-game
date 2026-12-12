@@ -53,6 +53,8 @@ func _ready() -> void:
 	if "--server" in uargs:
 		_start_server(uargs)
 		return
+	_update_ui_scale()
+	get_tree().root.size_changed.connect(_update_ui_scale)
 	_build_environment()
 	# Spelarna har bara Aim. Testrummet och testhallen byggs bara för
 	# självtestet (--selftest, --shot), som mäter rörelse och skott där.
@@ -82,6 +84,10 @@ func _ready() -> void:
 	add_child(hud)
 	hud.setup(player, self)
 
+	# mobil och platta: lägsta grafiknivån och lägre 3D-upplösning (se _apply_quality)
+	_mobile = preload("res://touch.gd").is_touch_device()
+	if _mobile:
+		quality = 0
 	_apply_quality()
 
 	menu = preload("res://menu.gd").new()
@@ -103,6 +109,11 @@ func _ready() -> void:
 	add_child(profile)
 	profile.changed.connect(_on_profile_changed)
 	profile.closed.connect(_on_profile_closed)
+	touch = preload("res://touch.gd").new()
+	touch.player = player
+	add_child(touch)
+	touch.pause_pressed.connect(_open_pause)
+	player.touch = touch
 	menu.profile_pressed.connect(_open_profile)
 	menu.join_pressed.connect(_play_online)
 	net.server_found.connect(_on_server_found)
@@ -300,6 +311,25 @@ func _open_menu(lookup := true) -> void:
 	get_viewport().disable_3d = true
 	player.input_enabled = false
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+
+
+## Gränssnittet räknas i samma enheter som CSS-pixlar. På webben skalas det med webbläsarens
+## devicePixelRatio, som följer zoomen och mobilens pixeltäthet, och i exe:n med Windows skalning.
+## Då blir startskärmen lika stor som podfish.app i samma webbläsare. 3D-bilden påverkas inte.
+## Testverktyg: --ui-scale=3 gör som en skärm med tre pixlar per CSS-pixel.
+func _update_ui_scale() -> void:
+	var s := 0.0
+	for a in OS.get_cmdline_user_args():
+		if a.begins_with("--ui-scale="):
+			s = float(a.substr(11))
+	if s <= 0.0:
+		if OS.get_name() == "Windows":
+			s = DisplayServer.screen_get_dpi() / 96.0
+		else:
+			s = DisplayServer.screen_get_scale()
+	s = clampf(s, 0.5, 4.0)
+	if not is_equal_approx(get_tree().root.content_scale_factor, s):
+		get_tree().root.content_scale_factor = s
 
 
 func _menu_shot() -> void:
@@ -558,7 +588,8 @@ func _unhandled_input(event: InputEvent) -> void:
 			KEY_F11:
 				var full := DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_FULLSCREEN
 				DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED if full else DisplayServer.WINDOW_MODE_FULLSCREEN)
-	elif event is InputEventMouseButton and event.pressed and Input.mouse_mode != Input.MOUSE_MODE_CAPTURED and not menu.visible and not pause.visible:
+	elif event is InputEventMouseButton and event.pressed and Input.mouse_mode != Input.MOUSE_MODE_CAPTURED and not menu.visible and not pause.visible \
+			and not touch_active():
 		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 
 
@@ -566,6 +597,7 @@ func _process(dt: float) -> void:
 	if _server:
 		return
 	_web_pointer_lock()
+	_update_touch()
 	# Om datorn inte orkar hålla flytet sänks grafiknivån automatiskt ett steg.
 	# På webben byter vi aldrig nivå av oss själva: bytet bygger om shaders
 	# och buffertar, vilket fryser spelet en lång stund i webbläsaren.
@@ -617,6 +649,11 @@ func _apply_quality() -> void:
 		# lägre 3D-upplösning kräver en extra bildbuffert och uppskalning,
 		# vilket i WebGL kostar mer än det sparar
 		vp.scaling_3d_scale = 1.0
+		if _mobile:
+			# ... utom på mobilen: där är det två till tre pixlar per CSS-pixel och en liten
+			# grafikprocessor. 3D-bilden ritas i ungefär CSS-upplösning och skalas upp, medan
+			# menyerna och HUD:en ritas skarpt ändå.
+			vp.scaling_3d_scale = clampf(1.25 / get_tree().root.content_scale_factor, 0.35, 1.0)
 		sun.directional_shadow_mode = DirectionalLight3D.SHADOW_ORTHOGONAL
 		sun.directional_shadow_max_distance = 40.0
 		lamp.shadow_enabled = false
@@ -1178,7 +1215,7 @@ const SETTINGS := "user://settings.cfg"
 
 
 func _open_pause() -> void:
-	pause.open(player.sensitivity)
+	pause.open(player.sensitivity, touch_active())
 	player.input_enabled = false
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 
@@ -1186,7 +1223,8 @@ func _open_pause() -> void:
 func _resume() -> void:
 	pause.hide()
 	player.input_enabled = true
-	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+	if not touch_active():
+		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 
 
 func _set_sensitivity(v: float) -> void:
@@ -1242,6 +1280,19 @@ func _start_server(uargs: PackedStringArray) -> void:
 
 ## SPELA ONLINE: fråga workern var servern finns och anslut dit.
 func _play_online() -> void:
+	if touch_active() and OS.has_feature("web"):
+		# Mobil och platta: helskärm och liggande läge. Det måste ske direkt efter trycket. iPhone
+		# kan inte låsa skärmen, och där vänder man mobilen själv (texten under knappen).
+		JavaScriptBridge.eval("""(async () => {
+			const e = document.documentElement;
+			try {
+				if (!document.fullscreenElement && !document.webkitFullscreenElement) {
+					if (e.requestFullscreen) await e.requestFullscreen({ navigationUI: 'hide' });
+					else if (e.webkitRequestFullscreen) e.webkitRequestFullscreen();
+				}
+				await screen.orientation.lock('landscape');
+			} catch (err) {}
+		})()""", true)
 	_want_join = true
 	menu.set_status("Letar efter servern …")
 	menu.set_joining(true)
@@ -1338,7 +1389,8 @@ func _on_team_changed(id: int, team: int) -> void:
 		remotes[id].queue_free()
 		remotes.erase(id)
 		_on_remote_joined(id, pname, team)
-	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+	if not touch_active():
+		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 
 
 func _on_net_failed(reason: String) -> void:
@@ -1427,7 +1479,7 @@ var crosshair := 0
 
 func _open_profile() -> void:
 	menu.blocked = true
-	profile.open(player_name, player.sensitivity, crosshair)
+	profile.open(player_name, player.sensitivity, crosshair, touch_active())
 
 
 func _on_profile_changed(n: String, sens: float, xhair: int) -> void:
@@ -1448,6 +1500,27 @@ func _apply_profile() -> void:
 	menu.set_player_name(player_name)
 
 
+# --- pekskärmen (touch.gd) ---
+var touch: CanvasLayer
+var _mobile := false                 # mobil eller platta enligt webbläsaren (touch.is_touch_device)
+
+
+func touch_active() -> bool:
+	return touch != null and touch.active
+
+
+## Pekstyrningen syns bara medan man spelar. I pekläget flyttar HUD:en och chatten upp, så att
+## nederkanten är fri för tummarna, och startskärmen säger att spelet spelas liggande.
+func _update_touch() -> void:
+	var on: bool = touch.active
+	touch.shown = on and not menu.visible and not pause.visible and not profile.visible \
+		and player.input_enabled and not chat.is_open()
+	if player.dead:
+		touch.duck = false     # man står upp igen när man kommer tillbaka
+	chat.top = on
+	menu.set_touch_hint(on)
+
+
 # --- webbläsaren ---
 var _had_capture := false
 
@@ -1455,7 +1528,8 @@ var _had_capture := false
 func _web_pointer_lock() -> void:
 	# I webbläsaren tar Esc alltid tillbaka musen (pointer lock) utan att
 	# spelet får säga nej. När det händer mitt i spelet öppnas Esc-menyn.
-	if not OS.has_feature("web") or menu.visible or pause.visible or not player.input_enabled:
+	# Med pekskärm fångas musen aldrig.
+	if not OS.has_feature("web") or menu.visible or pause.visible or not player.input_enabled or touch_active():
 		_had_capture = false
 		return
 	if Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:

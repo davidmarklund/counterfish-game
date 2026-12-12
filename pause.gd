@@ -15,6 +15,7 @@ const LINE := Color("#3C3C3A")
 
 var _slider: HSlider
 var _value: Label
+var _sens_label: Label
 var _resume: Button
 
 
@@ -70,6 +71,7 @@ func _ready() -> void:
 	var head := HBoxContainer.new()
 	var lab := Label.new()
 	lab.text = "MUSKÄNSLIGHET"
+	_sens_label = lab
 	lab.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	lab.add_theme_font_override("font", spaced)
 	lab.add_theme_font_size_override("font_size", 12)
@@ -126,7 +128,9 @@ func _ready() -> void:
 	hide()
 
 
-func open(sensitivity: float) -> void:
+## touch: pekskärmen, där reglaget styr hur fort man tittar runt när man drar med fingret
+func open(sensitivity: float, touch := false) -> void:
+	_sens_label.text = "KÄNSLIGHET" if touch else "MUSKÄNSLIGHET"
 	_slider.set_value_no_signal(sensitivity)
 	_value.text = "%.2f" % sensitivity
 	show()

@@ -25,6 +25,10 @@ var _dialog: Control              # nedladdningsrutan (bara på webben)
 var _dl_info: Label
 var _dl_url := DOWNLOAD_URL
 var _http: HTTPRequest
+var _bg: ColorRect
+var _logo: Control
+var _hint: Label
+var _touch := false
 
 
 func _ready() -> void:
@@ -35,33 +39,35 @@ func _ready() -> void:
 	var bold := SystemFont.new()
 	bold.font_names = names
 	bold.font_weight = 700
-	var spaced := FontVariation.new()      # versaler med luft, som knappen på podfish.app
+	var spaced := FontVariation.new()      # versaler med luft, som knappen på podfish.app (0,05 em)
 	spaced.base_font = bold
-	spaced.spacing_glyph = 2
+	spaced.spacing_glyph = 1
 	_regular = regular
 	_bold = bold
 	_spaced = spaced
 	var mono := SystemFont.new()
 	mono.font_names = PackedStringArray(["Consolas", "Roboto Mono", "monospace"])
 
-	var bg := ColorRect.new()
-	bg.color = BG
-	bg.set_anchors_preset(Control.PRESET_FULL_RECT)
-	add_child(bg)
+	_bg = ColorRect.new()
+	_bg.color = BG
+	_bg.set_anchors_preset(Control.PRESET_FULL_RECT)
+	add_child(_bg)
 	var center := CenterContainer.new()
 	center.set_anchors_preset(Control.PRESET_FULL_RECT)
 	add_child(center)
+	# Måtten är podfish.app:s och flashfish.app:s (CSS-pixlar), se _layout.
 	var box := VBoxContainer.new()
-	box.add_theme_constant_override("separation", 44)
+	box.add_theme_constant_override("separation", 48)
 	center.add_child(box)
 
-	box.add_child(FishLogo.new(LIME))
+	_logo = FishLogo.new(LIME)
+	box.add_child(_logo)
 
 	_start = Button.new()
 	_start.text = "SPELA"
-	_start.custom_minimum_size = Vector2(236, 44)
+	_start.custom_minimum_size = Vector2(320, 63)
 	_start.add_theme_font_override("font", spaced)
-	_start.add_theme_font_size_override("font_size", 15)
+	_start.add_theme_font_size_override("font_size", 18)
 	for state in ["font_color", "font_hover_color", "font_pressed_color", "font_focus_color"]:
 		_start.add_theme_color_override(state, BG)
 	_start.add_theme_stylebox_override("normal", _pill(LIME, LIME, 0))
@@ -73,7 +79,7 @@ func _ready() -> void:
 	_start.pressed.connect(_join)
 	# under knappen: om servern är igång, eller vad som gick fel
 	var online := VBoxContainer.new()
-	online.add_theme_constant_override("separation", 14)
+	online.add_theme_constant_override("separation", 16)
 	var start_row := CenterContainer.new()
 	start_row.add_child(_start)
 	online.add_child(start_row)
@@ -83,16 +89,28 @@ func _ready() -> void:
 	_status.add_theme_font_size_override("font_size", 13)
 	_status.add_theme_color_override("font_color", DIM)
 	_status.custom_minimum_size = Vector2(0, 18)
-	online.add_child(_status)
+	var info := VBoxContainer.new()
+	info.add_theme_constant_override("separation", 6)
+	info.add_child(_status)
+	# på mobil och platta, när skärmen står upp (se set_touch_hint)
+	_hint = Label.new()
+	_hint.text = "Spelas i liggande läge"
+	_hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_hint.add_theme_font_override("font", regular)
+	_hint.add_theme_font_size_override("font_size", 13)
+	_hint.add_theme_color_override("font_color", DIM)
+	_hint.visible = false
+	info.add_child(_hint)
+	online.add_child(info)
 	box.add_child(online)
 
-	# profil uppe till höger: namnet och en rund ikon man klickar på
+	# profil uppe till höger: namnet och en rund ikon man klickar på, 16 px från hörnet som på podfish.app
 	var corner := HBoxContainer.new()
 	corner.set_anchors_preset(Control.PRESET_TOP_RIGHT)
 	corner.offset_left = -420
-	corner.offset_right = -28
-	corner.offset_top = 24
-	corner.offset_bottom = 68
+	corner.offset_right = -16
+	corner.offset_top = 16
+	corner.offset_bottom = 60
 	corner.add_theme_constant_override("separation", 12)
 	corner.alignment = BoxContainer.ALIGNMENT_END
 	_name_label = Label.new()
@@ -104,12 +122,45 @@ func _ready() -> void:
 	var icon := ProfileIcon.new()
 	icon.pressed.connect(func() -> void: profile_pressed.emit())
 	corner.add_child(icon)
-	# på webben: en ikon som laddar ner exe-versionen (zip-filen)
-	if OS.has_feature("web"):
+	# på webben: en ikon som laddar ner exe-versionen (zip-filen), men inte på mobil och platta,
+	# där spelet bara finns i webbläsaren
+	if OS.has_feature("web") and not preload("res://touch.gd").is_touch_device():
 		var dl := DownloadIcon.new()
 		dl.pressed.connect(_open_download)
 		corner.add_child(dl)
 	add_child(corner)
+	_bg.resized.connect(_layout)
+	_layout.call_deferred()
+
+
+## Storlekarna från podfish.app och flashfish.app, i CSS-pixlar (main.gd skalar gränssnittet så):
+## loggan min(64vw, 300px) bred, knappen min(100%, 320px) bred och 63 hög, 48 px mellan dem,
+## raden under knappen 16 px ner, och 32/24 px marginal runt om. På en liggande mobil krymper
+## loggan så att allt får plats på höjden (sidorna rullar i stället).
+func _layout() -> void:
+	var vs := _bg.size
+	if vs.x <= 0.0 or vs.y <= 0.0:
+		return
+	_hint.visible = _touch and vs.y > vs.x
+	var aspect := 374.0 / 378.0       # fiskens höjd delad med bredden, med strecket
+	var others := 32.0 * 2.0 + 48.0 + 63.0 + 16.0 + 18.0 + (24.0 if _hint.visible else 0.0)
+	var lw := minf(vs.x * 0.64, 300.0)
+	lw = maxf(minf(lw, (vs.y - others) / aspect), 60.0)
+	_logo.custom_minimum_size = Vector2(lw, lw * aspect).round()
+	_start.custom_minimum_size = Vector2(minf(vs.x - 48.0, 320.0), 63.0)
+	_fit_status()
+
+
+## Raden under knappen är en rad, men bryts om den inte ryms på skärmen (som på sidorna).
+func _fit_status() -> void:
+	var maxw := _bg.size.x - 48.0
+	var w := _regular.get_string_size(_status.text, HORIZONTAL_ALIGNMENT_LEFT, -1, 13).x
+	if maxw > 0.0 and w > maxw:
+		_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		_status.custom_minimum_size.x = maxw
+	else:
+		_status.autowrap_mode = TextServer.AUTOWRAP_OFF
+		_status.custom_minimum_size.x = 0.0
 
 
 func _join() -> void:
@@ -122,6 +173,15 @@ func _join() -> void:
 func set_status(text: String, error := false) -> void:
 	_status.text = text
 	_status.add_theme_color_override("font_color", Color("#E36E6E") if error else DIM)
+	if _bg:
+		_fit_status()
+
+
+## Pekskärm (main.gd): då står det under knappen att spelet spelas liggande, när skärmen står upp.
+func set_touch_hint(on: bool) -> void:
+	if on != _touch:
+		_touch = on
+		_layout()
 
 
 func set_joining(on: bool) -> void:
@@ -337,42 +397,44 @@ func set_player_name(n: String) -> void:
 	_name_label.text = n
 
 
-class ProfileIcon extends Button:
-	## Rund knapp med en enkel figur (huvud och axlar), lime när man pekar.
-	func _init() -> void:
+class CornerIcon extends Button:
+	## Rund knapp som på podfish.app: 44 px, tunn grå ring och en ljus symbol på 20 x 20 med
+	## 1,8 px breda streck. Ringen och symbolen blir lime när man pekar.
+	func _init(tip: String) -> void:
 		custom_minimum_size = Vector2(44, 44)
 		focus_mode = Control.FOCUS_NONE
 		flat = true
-		tooltip_text = "Profil: namn, känslighet och sikte"
+		tooltip_text = tip
 		mouse_entered.connect(queue_redraw)
 		mouse_exited.connect(queue_redraw)
 
 	func _draw() -> void:
-		var c := Color("#D2E36E") if is_hovered() else Color("#A7A7A4")
+		var hot := is_hovered()
 		var m := size * 0.5
-		var r := minf(size.x, size.y) * 0.5 - 1.5
-		draw_arc(m, r, 0.0, TAU, 64, c, 2.0, true)
-		draw_arc(m + Vector2(0, -5), 5.5, 0.0, TAU, 32, c, 2.0, true)
-		# axlarna: en båge som klipps av cirkeln nedtill
-		draw_arc(m + Vector2(0, 15), 11.0, PI * 1.12, PI * 1.88, 24, c, 2.0, true)
+		draw_arc(m, minf(size.x, size.y) * 0.5 - 0.5, 0.0, TAU, 64,
+			Color("#D2E36E") if hot else Color("#3C3C3A"), 1.0, true)
+		_symbol(m, Color("#D2E36E") if hot else Color("#EFEEEA"))
+
+	func _symbol(_m: Vector2, _c: Color) -> void:
+		pass
 
 
-
-class DownloadIcon extends Button:
-	## Rund knapp med en pil ner mot ett streck, lime när man pekar.
+class ProfileIcon extends CornerIcon:
+	## Huvud och axlar.
 	func _init() -> void:
-		custom_minimum_size = Vector2(44, 44)
-		focus_mode = Control.FOCUS_NONE
-		flat = true
-		tooltip_text = "Ladda ner spelet för Windows (zip)"
-		mouse_entered.connect(queue_redraw)
-		mouse_exited.connect(queue_redraw)
+		super("Profil: namn, känslighet och sikte")
 
-	func _draw() -> void:
-		var c := Color("#D2E36E") if is_hovered() else Color("#A7A7A4")
-		var m := size * 0.5
-		var r := minf(size.x, size.y) * 0.5 - 1.5
-		draw_arc(m, r, 0.0, TAU, 64, c, 2.0, true)
-		draw_line(m + Vector2(0, -10), m + Vector2(0, 5), c, 2.0, true)
-		draw_polyline(PackedVector2Array([m + Vector2(-6, -1), m + Vector2(0, 5), m + Vector2(6, -1)]), c, 2.0, true)
-		draw_line(m + Vector2(-9, 10), m + Vector2(9, 10), c, 2.0, true)
+	func _symbol(m: Vector2, c: Color) -> void:
+		draw_arc(m + Vector2(0, -3.5), 4.0, 0.0, TAU, 32, c, 1.8, true)
+		draw_arc(m + Vector2(0, 11.0), 8.5, PI * 1.13, PI * 1.87, 24, c, 1.8, true)
+
+
+class DownloadIcon extends CornerIcon:
+	## En pil ner mot ett streck.
+	func _init() -> void:
+		super("Ladda ner spelet för Windows (zip)")
+
+	func _symbol(m: Vector2, c: Color) -> void:
+		draw_line(m + Vector2(0, -8), m + Vector2(0, 4), c, 1.8, true)
+		draw_polyline(PackedVector2Array([m + Vector2(-5, -1), m + Vector2(0, 4), m + Vector2(5, -1)]), c, 1.8, true)
+		draw_line(m + Vector2(-7, 8), m + Vector2(7, 8), c, 1.8, true)

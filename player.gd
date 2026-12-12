@@ -80,6 +80,7 @@ var fall_velocity := 0.0            # flFallVelocity i u/s
 # Kommandon för denna tick. En testbot kan sätta dem direkt (bot = true).
 var bot := false
 var input_enabled := true
+var touch = null                    # touch.gd: pekstyrningen på mobil och platta (main sätter den)
 var cmd_forward := 0.0
 var cmd_side := 0.0
 var cmd_jump := false
@@ -187,8 +188,9 @@ func _unhandled_input(event: InputEvent) -> void:
 	if bot:
 		return
 	if event is InputEventMouseMotion and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
-		yaw -= event.relative.x * 0.022 * sensitivity
-		pitch = clamp(pitch - event.relative.y * 0.022 * sensitivity, -89.0, 89.0)
+		# screen_relative: i skärmpixlar, så känsligheten inte ändras av gränssnittets skala (main.gd)
+		yaw -= event.screen_relative.x * 0.022 * sensitivity
+		pitch = clamp(pitch - event.screen_relative.y * 0.022 * sensitivity, -89.0, 89.0)
 	elif event is InputEventMouseButton and event.pressed:
 		# rullhjulet som hopp, som många binder det i 1.6
 		if event.button_index == MOUSE_BUTTON_WHEEL_DOWN or event.button_index == MOUSE_BUTTON_WHEEL_UP:
@@ -235,6 +237,30 @@ func _read_input() -> void:
 	# hoppen. Rullhjulet ger ett tryck på en tick.
 	cmd_jump = _jump_queued or Input.is_physical_key_pressed(KEY_SPACE)
 	_jump_queued = false
+	if touch and touch.active:
+		# pekskärmen (touch.gd): spaken går analogt, ducka växlar, bytknappen tar nästa vapen
+		var mv: Vector2 = touch.move
+		cmd_forward = clampf(cmd_forward + mv.y, -1.0, 1.0)
+		cmd_side = clampf(cmd_side + mv.x, -1.0, 1.0)
+		cmd_fire = cmd_fire or touch.take_fire()
+		cmd_duck = cmd_duck or touch.duck
+		cmd_reload = cmd_reload or touch.take_reload()
+		cmd_jump = touch.take_jump() or cmd_jump
+		if touch.take_switch():
+			cmd_slot = _next_slot()
+
+
+## Nästa vapen man har efter det som är framme: 1 gevär, 2 pistol, 3 kniv och runt igen.
+func _next_slot() -> int:
+	var cur := 1
+	for n in [1, 2, 3]:
+		if weapon.kind_in_slot(n) == weapon.slot:
+			cur = n
+	for k in range(1, 4):
+		var n := (cur - 1 + k) % 3 + 1
+		if weapon.owned.get(weapon.kind_in_slot(n), false):
+			return n
+	return 0
 
 
 # ---------------------------------------------------------------------------

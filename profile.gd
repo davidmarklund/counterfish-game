@@ -24,6 +24,7 @@ var crosshair := 0
 var _name: LineEdit
 var _slider: HSlider
 var _value: Label
+var _sens_label: Label
 var _swatches: Array[Button] = []
 var _preview: Control
 var _color_label: Label
@@ -103,6 +104,7 @@ func _ready() -> void:
 	sbox.add_theme_constant_override("separation", 10)
 	var head := HBoxContainer.new()
 	var sl := _label("MUSKÄNSLIGHET", spaced)
+	_sens_label = sl
 	sl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	head.add_child(sl)
 	_value = Label.new()
@@ -186,7 +188,9 @@ func _ready() -> void:
 	hide()
 
 
-func open(player_name: String, sensitivity: float, xhair: int) -> void:
+## touch: pekskärmen, där reglaget styr hur fort man tittar runt när man drar med fingret
+func open(player_name: String, sensitivity: float, xhair: int, touch := false) -> void:
+	_sens_label.text = "KÄNSLIGHET" if touch else "MUSKÄNSLIGHET"
 	_name.text = player_name
 	_slider.set_value_no_signal(sensitivity)
 	_value.text = "%.2f" % sensitivity

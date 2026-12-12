@@ -83,7 +83,9 @@ func _draw_hud() -> void:
 	if _f_reg == null:
 		_sb_fonts()
 	var ph := 60.0 * s                       # pillens höjd
-	var py := vs.y - 26.0 * s - ph
+	# med pekskärm ligger pillerna uppe, så att nederkanten är fri för tummarna (touch.gd)
+	var top: bool = main.touch_active()
+	var py := 26.0 * s if top else vs.y - 26.0 * s - ph
 	var num := 30.0 * s
 	var ny := py + ph * 0.5 + num * 0.36     # baslinje för siffrorna
 
@@ -110,7 +112,7 @@ func _draw_hud() -> void:
 	_sb_text(_f_bold, "0", Vector2(ar.position.x + 58.0 * s, ny), num, SB_DIM)
 
 	var mid := vs * 0.5
-	_weapon_slots(vs, s, py)
+	_weapon_slots(vs, s, py + ph + 8.0 + maxf(11.0 * s, 9.0) if top else py - 14.0 * s)
 	if not w.is_gun():
 		_knife_pill(vs, s, py, ph)
 	else:
@@ -152,10 +154,14 @@ func _draw_hud() -> void:
 
 	# --- fps och grafiknivå (F3), diskret uppe till höger ---
 	var fps := "%d FPS  ·  %s" % [Engine.get_frames_per_second(), main.quality_name().to_upper()]
-	_sb_text(_f_spaced, fps, Vector2(vs.x - 26.0 * s, 34.0 * s), 11.0 * s, Color(SB_DIM, 0.8), 2)
+	if top:      # under paus- och poängknapparna i mitten (touch.gd)
+		_sb_text(_f_spaced, fps, Vector2(mid.x, 82.0), 9.0, Color(SB_DIM, 0.8), 1)
+	else:
+		_sb_text(_f_spaced, fps, Vector2(vs.x - 26.0 * s, 34.0 * s), 11.0 * s, Color(SB_DIM, 0.8), 2)
 
 
-	if force_scoreboard or (player.input_enabled and Input.is_physical_key_pressed(KEY_TAB)):
+	if force_scoreboard or (player.input_enabled and Input.is_physical_key_pressed(KEY_TAB)) \
+			or (top and main.touch.scores):
 		_scoreboard(vs, s)
 
 
@@ -166,12 +172,12 @@ func _knife_pill(vs: Vector2, s: float, py: float, ph: float) -> void:
 	_sb_text(_f_spaced, "KNIV", Vector2(r.get_center().x, r.get_center().y + 6.0 * s), 15.0 * s, SB_TEXT, 1)
 
 
-func _weapon_slots(vs: Vector2, s: float, py: float) -> void:
-	# 1 AK-47/M4A1 · 2 GLOCK/USP · 3 KNIV ovanför ammunitionen; det som är framme är lime
+func _weapon_slots(vs: Vector2, s: float, y: float) -> void:
+	# 1 AK-47/M4A1 · 2 GLOCK/USP · 3 KNIV ovanför ammunitionen (under den med pekskärm), med
+	# baslinjen y; det som är framme är lime
 	var w = player.weapon
 	var x := vs.x - 26.0 * s - 12.0 * s
-	var y := py - 14.0 * s
-	var fs := 11.0 * s
+	var fs := maxf(11.0 * s, 9.0)        # läsbar även på en liten mobil
 	for n: int in [3, 2, 1]:
 		var k: int = w.kind_in_slot(n)
 		var label := "%d  %s" % [n, String(w.DEFS[k].name).to_upper()]

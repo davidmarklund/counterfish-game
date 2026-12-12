@@ -20,6 +20,7 @@ const MAX_LINES := 8
 var _box: VBoxContainer
 var _edit: LineEdit
 var _lines: Array = []   # [RichTextLabel, tid]
+var top := false         # pekskärmen: raderna under hälsan uppe till vänster (main sätter det)
 var _font: Font
 var _bold: Font
 
@@ -148,6 +149,9 @@ func _process(_dt: float) -> void:
 	var h := _box.get_combined_minimum_size().y
 	_box.size = Vector2(w, h)
 	_box.position = Vector2(26.0 * s, box_bottom - h)
+	if top:
+		# pekläget: HUD:en ligger uppe, och nederkanten behövs för tummarna
+		_box.position.y = 26.0 * s + 60.0 * s + 18.0 * s
 	var now := Time.get_ticks_msec() / 1000.0
 	for l in _lines:
 		var r: RichTextLabel = l[0]
